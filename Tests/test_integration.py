@@ -133,7 +133,8 @@ def test_hierarchical_varlen_forward_backward_step(hw_list: List[Tuple[int, int]
 
     torch.manual_seed(0)
     model = TwoStageHierarchicalVisionNet(num_classes=16).to(device="cuda", dtype=torch.float16)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+    # Use eps=1e-4 because default eps=1e-8 underflows to 0.0 in pure FP16, causing division by zero.
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01, eps=1e-4)
 
     x, cu_seqlens, grid_hw = make_patch_batch(hw_list, in_channels=48)
     x = x.detach().requires_grad_(True)

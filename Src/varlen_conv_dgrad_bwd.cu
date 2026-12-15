@@ -123,10 +123,10 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_dgrad_s2_parit
 
     union alignas(16) SmemStorage {
         struct {
-            uint16_t A_raw[NUM_STAGES][SMEM_A_ELEMS];
-            uint16_t B_raw[NUM_STAGES][SMEM_B_ELEMS];
+            alignas(16) uint16_t A_raw[NUM_STAGES][SMEM_A_ELEMS];
+            alignas(16) uint16_t B_raw[NUM_STAGES][SMEM_B_ELEMS];
         } gemm;
-        uint16_t C_raw[SMEM_C_ELEMS];
+        alignas(16) uint16_t C_raw[SMEM_C_ELEMS];
     };
 
     __shared__ SmemStorage smem;
@@ -153,34 +153,23 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_dgrad_s2_parit
     const int Wp = (W > PARITY_X) ? ((W - PARITY_X + 1) >> 1) : 0;
 
     // --- 3. CuTe Layouts, Swizzle, TiledCopy & TiledMMA Setup ---
-    using SwizzleAB = typename varlen_convolution::detail::SwizzleSelector<BK * 2, 2>::type;
-    auto smem_layout_A_2d = cute::composition(
-        SwizzleAB{},
-        cute::Layout<cute::Shape<cute::Int<BM>, cute::Int<BK>>,
-                     cute::Stride<cute::Int<BK>, cute::_1>>{});
     auto smem_layout_A = cute::tile_to_shape(
-        smem_layout_A_2d,
+        varlen_convolution::detail::make_smem_atom_half_kmajor<BK>(),
         cute::make_shape(cute::Int<BM>{}, cute::Int<BK>{}, cute::Int<NUM_STAGES>{}));
     auto sA = cute::make_tensor(
         cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(&smem.gemm.A_raw[0][0])),
         smem_layout_A);
 
-    auto smem_layout_B_2d = cute::composition(
-        SwizzleAB{},
-        cute::Layout<cute::Shape<cute::Int<BN>, cute::Int<BK>>,
-                     cute::Stride<cute::Int<BK>, cute::_1>>{});
     auto smem_layout_B = cute::tile_to_shape(
-        smem_layout_B_2d,
+        varlen_convolution::detail::make_smem_atom_half_kmajor<BK>(),
         cute::make_shape(cute::Int<BN>{}, cute::Int<BK>{}, cute::Int<NUM_STAGES>{}));
     auto sB = cute::make_tensor(
         cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(&smem.gemm.B_raw[0][0])),
         smem_layout_B);
 
-    using SwizzleC = typename varlen_convolution::detail::SwizzleSelector<BN * 2, 2>::type;
-    auto smem_layout_C = cute::composition(
-        SwizzleC{},
-        cute::Layout<cute::Shape<cute::Int<BM>, cute::Int<BN>>,
-                     cute::Stride<cute::Int<BN>, cute::_1>>{});
+    auto smem_layout_C = cute::tile_to_shape(
+        varlen_convolution::detail::make_smem_atom_half_rowmajor<BN>(),
+        cute::make_shape(cute::Int<BM>{}, cute::Int<BN>{}));
     auto sC = cute::make_tensor(
         cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(smem.C_raw)),
         smem_layout_C);
@@ -239,18 +228,19 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_dgrad_s2_parit
     auto tiled_mma = cute::make_tiled_mma(
         varlen_convolution::detail::Sm75MmaAtom{},
         cute::Layout<cute::Shape<cute::_2, cute::_2, cute::_1>,
-                     cute::Stride<cute::_1, cute::_2, cute::_4>>{});
+                     cute::Stride<cute::_1, cute::_2, cute::_4>>{},
+        cute::Tile<cute::_32, cute::_32, cute::_16>{});
     auto thr_mma = tiled_mma.get_slice(tid);
 
     auto s2r_tiled_copy_A = cute::make_tiled_copy_A(
-        cute::Copy_Atom<cute::SM75_U32x2_LDSM_N, cutlass::half_t>{}, tiled_mma);
+        cute::Copy_Atom<cute::SM75_U32x4_LDSM_N, cutlass::half_t>{}, tiled_mma);
     auto thr_s2r_A = s2r_tiled_copy_A.get_slice(tid);
     auto tXsA_s2r = thr_s2r_A.partition_S(sA);
     auto tCrA = thr_mma.partition_fragment_A(sA(cute::_, cute::_, cute::Int<0>{}));
     auto tXrA_s2r = thr_s2r_A.retile_D(tCrA);
 
     auto s2r_tiled_copy_B = cute::make_tiled_copy_B(
-        cute::Copy_Atom<cute::SM75_U32x1_LDSM_N, cutlass::half_t>{}, tiled_mma);
+        cute::Copy_Atom<cute::SM75_U32x4_LDSM_N, cutlass::half_t>{}, tiled_mma);
     auto thr_s2r_B = s2r_tiled_copy_B.get_slice(tid);
     auto tXsB_s2r = thr_s2r_B.partition_S(sB);
     auto tCrB = thr_mma.partition_fragment_B(sB(cute::_, cute::_, cute::Int<0>{}));
@@ -369,15 +359,17 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_dgrad_s2_parit
     auto write_r2s = [&](auto stage_tag) {
         #pragma unroll
         for (int m_rep = 0; m_rep < M_REPS_A; ++m_rep) {
-            *reinterpret_cast<uint4*>(&tXsA_r2s(cute::Int<0>{}, m_rep, cute::Int<0>{}, stage_tag)) =
-                tArA_u4[m_rep];
+            varlen_convolution::detail::st_shared_u4(
+                &tXsA_r2s(cute::Int<0>{}, m_rep, cute::Int<0>{}, stage_tag),
+                tArA_u4[m_rep]);
         }
         #pragma unroll
         for (int n_rep = 0; n_rep < N_REPS_B; ++n_rep) {
             #pragma unroll
             for (int k_rep = 0; k_rep < K_REPS_B; ++k_rep) {
-                *reinterpret_cast<uint4*>(&tXsB_r2s(cute::Int<0>{}, n_rep, k_rep, stage_tag)) =
-                    *reinterpret_cast<const uint4*>(&tBrB_g2r(cute::Int<0>{}, n_rep, k_rep));
+                varlen_convolution::detail::st_shared_u4(
+                    &tXsB_r2s(cute::Int<0>{}, n_rep, k_rep, stage_tag),
+                    *reinterpret_cast<const uint4*>(&tBrB_g2r(cute::Int<0>{}, n_rep, k_rep)));
             }
         }
     };
@@ -387,7 +379,7 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_dgrad_s2_parit
         cute::copy(s2r_tiled_copy_B, tXsB_s2r(cute::_, cute::_, cute::_, stage_tag), tXrB_s2r);
 
         #pragma unroll
-        for (int k_mma = 0; k_mma < BK / 8; ++k_mma) {
+        for (int k_mma = 0; k_mma < cute::size<2>(tCrA); ++k_mma) {
             cute::gemm(tiled_mma, tCrA(cute::_, cute::_, k_mma), tCrB(cute::_, cute::_, k_mma), tCrC);
         }
     };

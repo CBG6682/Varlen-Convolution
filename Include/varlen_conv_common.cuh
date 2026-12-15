@@ -8,6 +8,7 @@
 #include <cute/algorithm/gemm.hpp>
 #include <cute/arch/copy_sm75.hpp>
 #include <cute/arch/mma_sm75.hpp>
+#include <cute/arch/util.hpp>
 #include <cute/atom/copy_atom.hpp>
 #include <cute/atom/mma_atom.hpp>
 #include <cutlass/half.h>
@@ -97,6 +98,51 @@ using Sm75MmaAtom = cute::MMA_Atom<cute::SM75_16x8x8_F32F16F16F32_TN>;
 
 // Standard 128-bit vector type for CuTe UniversalCopy on SM75+.
 using CopyVec128 = cute::uint128_t;
+
+// Forces a single 128-bit shared store (STS.128) to avoid 4x 32-bit STS bank conflicts.
+__device__ __forceinline__ void st_shared_u4(void* smem_ptr, const uint4& val) {
+#if defined(__CUDA_ARCH__)
+    const uint32_t smem_addr = cute::cast_smem_ptr_to_uint(smem_ptr);
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                 :
+                 : "r"(smem_addr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w)
+                 : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = val;
+#endif
+}
+
+// Builds a 2D half_t SMEM swizzle atom capped at 128 B (64 elements, 32 banks) to prevent multi-way conflicts.
+template <int DIM, bool MN_MAJOR>
+__host__ __device__ constexpr auto make_smem_atom_half_2d() {
+    constexpr int ATOM_DIM = (DIM >= 64) ? 64 : DIM;
+    static_assert(DIM > 0 && DIM % ATOM_DIM == 0 && ATOM_DIM >= 16,
+                  "SMEM half atom dimension must be >= 16 and divisible by capped atom width (<= 64)");
+    using SwizzleOp = typename SwizzleSelector<ATOM_DIM * 2, 2>::type;
+    using BaseLayout = std::conditional_t<
+        MN_MAJOR,
+        cute::Layout<cute::Shape<cute::Int<ATOM_DIM>, cute::_8>,
+                     cute::Stride<cute::_1, cute::Int<ATOM_DIM>>>,
+        cute::Layout<cute::Shape<cute::_8, cute::Int<ATOM_DIM>>,
+                     cute::Stride<cute::Int<ATOM_DIM>, cute::_1>>>;
+    return cute::composition(SwizzleOp{}, BaseLayout{});
+}
+
+template <int BK>
+__host__ __device__ constexpr auto make_smem_atom_half_kmajor() {
+    static_assert(BK == 16 || BK == 32 || BK == 64, "make_smem_atom_half_kmajor supports BK in {16, 32, 64}");
+    return make_smem_atom_half_2d<BK, false>();
+}
+
+template <int DIM>
+__host__ __device__ constexpr auto make_smem_atom_half_mnmajor() {
+    return make_smem_atom_half_2d<DIM, true>();
+}
+
+template <int DIM>
+__host__ __device__ constexpr auto make_smem_atom_half_rowmajor() {
+    return make_smem_atom_half_2d<DIM, false>();
+}
 
 } // namespace detail
 } // namespace varlen_convolution

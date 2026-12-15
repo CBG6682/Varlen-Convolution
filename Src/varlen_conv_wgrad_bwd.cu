@@ -79,24 +79,14 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
     const int total_k_steps = (p_end > p_begin) ? ((p_end - p_begin + BK - 1) / BK) : 0;
 
     // 3. SMEM, Copy, and MMA definitions
-    using SwizzleA = typename varlen_convolution::detail::SwizzleSelector<BM * 2, 2>::type;
-    using SwizzleB = typename varlen_convolution::detail::SwizzleSelector<BN * 2, 2>::type;
     using SwizzleC = typename varlen_convolution::detail::SwizzleSelector<BN * 4, 4>::type;
 
-    using SmemLayoutAtomA = decltype(cute::composition(
-        SwizzleA{},
-        cute::Layout<cute::Shape<cute::Int<BM>, cute::Int<BK>>,
-                     cute::Stride<cute::_1, cute::Int<BM>>>{}));
     using SmemLayoutA = decltype(cute::tile_to_shape(
-        SmemLayoutAtomA{},
+        varlen_convolution::detail::make_smem_atom_half_mnmajor<BM>(),
         cute::Shape<cute::Int<BM>, cute::Int<BK>, cute::Int<NUM_STAGES>>{}));
 
-    using SmemLayoutAtomB = decltype(cute::composition(
-        SwizzleB{},
-        cute::Layout<cute::Shape<cute::Int<BN>, cute::Int<BK>>,
-                     cute::Stride<cute::_1, cute::Int<BN>>>{}));
     using SmemLayoutB = decltype(cute::tile_to_shape(
-        SmemLayoutAtomB{},
+        varlen_convolution::detail::make_smem_atom_half_mnmajor<BN>(),
         cute::Shape<cute::Int<BN>, cute::Int<BK>, cute::Int<NUM_STAGES>>{}));
 
     using SmemLayoutC = decltype(cute::composition(
@@ -111,14 +101,19 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
         cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(smem.mainloop.sB_raw)),
         SmemLayoutB{});
 
-    // TiledMMA balances 4 warps across (M, N)
+    // TiledMMA balances 4 warps across (M, N) with 16-wide K permutation for LDSM_T x4
     using WarpLayout = cute::conditional_t<
         BM == 64,
         cute::Layout<cute::Shape<cute::_2, cute::_2, cute::_1>,
                      cute::Stride<cute::_1, cute::_2, cute::_4>>,
         cute::Layout<cute::Shape<cute::_1, cute::_4, cute::_1>,
                      cute::Stride<cute::_1, cute::_1, cute::_4>>>;
-    auto tiled_mma = cute::make_tiled_mma(varlen_convolution::detail::Sm75MmaAtom{}, WarpLayout{});
+    using PermTile = cute::conditional_t<
+        BM == 64,
+        cute::Tile<cute::_32, cute::_32, cute::_16>,
+        cute::Tile<cute::_16, cute::_64, cute::_16>>;
+    auto tiled_mma = cute::make_tiled_mma(
+        varlen_convolution::detail::Sm75MmaAtom{}, WarpLayout{}, PermTile{});
     auto thr_mma = tiled_mma.get_thread_slice(tid);
 
     auto tCrA = thr_mma.partition_fragment_A(sA(cute::_, cute::_, cute::_0{}));
@@ -127,15 +122,15 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
         cute::make_tensor(cute::make_smem_ptr(smem.sC), SmemLayoutC{}));
     cute::clear(tCrC);
 
-    // S2R transposed ldmatrix copies for M-major sA and N-major sB
+    // S2R transposed ldmatrix x4 copies for M-major sA and N-major sB
     auto s2r_tiled_copy_a = cute::make_tiled_copy_A(
-        cute::Copy_Atom<cute::SM75_U16x4_LDSM_T, cutlass::half_t>{}, tiled_mma);
+        cute::Copy_Atom<cute::SM75_U16x8_LDSM_T, cutlass::half_t>{}, tiled_mma);
     auto s2r_thr_copy_a = s2r_tiled_copy_a.get_thread_slice(tid);
     auto tXsA_r = s2r_thr_copy_a.partition_S(sA);
     auto tCrA_copy_view = s2r_thr_copy_a.retile_D(tCrA);
 
     auto s2r_tiled_copy_b = cute::make_tiled_copy_B(
-        cute::Copy_Atom<cute::SM75_U16x2_LDSM_T, cutlass::half_t>{}, tiled_mma);
+        cute::Copy_Atom<cute::SM75_U16x8_LDSM_T, cutlass::half_t>{}, tiled_mma);
     auto s2r_thr_copy_b = s2r_tiled_copy_b.get_thread_slice(tid);
     auto tXsB_r = s2r_thr_copy_b.partition_S(sB);
     auto tCrB_copy_view = s2r_thr_copy_b.retile_D(tCrB);
@@ -193,6 +188,16 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
             }
         }
 
+        static_assert(M_REPS_A == 1, "Wgrad A G2R expects M_REPS_A == 1");
+        const int a_m_local = cute::get<0>(tAcA(cute::_0{}, cute::_0{}, cute::_0{}));
+        const int c_global = c_base + a_m_local;
+        const bool c_valid = (c_global < D_in);
+        int a_k_local[K_REPS_A];
+        #pragma unroll
+        for (int rk = 0; rk < K_REPS_A; ++rk) {
+            a_k_local[rk] = cute::get<1>(tAcA(cute::_0{}, cute::_0{}, rk));
+        }
+
         int cur_img = varlen_convolution::detail::binary_search_cu(cu_out, B, p_begin);
         int cur_out_start = cu_out[cur_img];
         int cur_img_end = cu_out[cur_img + 1];
@@ -200,6 +205,11 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
         int cur_H = grid_hw[cur_img * 2 + 0];
         int cur_W = grid_hw[cur_img * 2 + 1];
         int cur_Wo = hw_out[cur_img * 2 + 1];
+        int cur_step_dy = BK / cur_Wo;
+        int cur_step_dx = BK - cur_step_dy * cur_Wo;
+        int cur_oy[K_REPS_A];
+        int cur_ox[K_REPS_A];
+        bool coord_synced = false;
 
         auto load_g2r = [&](int k_step) {
             const int p_base = p_begin + k_step * BK;
@@ -226,23 +236,60 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
                 cur_H = grid_hw[cur_img * 2 + 0];
                 cur_W = grid_hw[cur_img * 2 + 1];
                 cur_Wo = hw_out[cur_img * 2 + 1];
+                cur_step_dy = BK / cur_Wo;
+                cur_step_dx = BK - cur_step_dy * cur_Wo;
+                coord_synced = false;
             }
             const bool all_same_img = (p_base + BK <= cur_img_end);
 
-            // Load x (A) per token row with implicit spatial padding
+            // Load x (A) per token row with O(1) incremental coordinates in the interior fast-path
             if (tid < ACTIVE_THREADS_A) {
-                #pragma unroll
-                for (int rm = 0; rm < M_REPS_A; ++rm) {
+                if (!c_valid) {
                     #pragma unroll
                     for (int rk = 0; rk < K_REPS_A; ++rk) {
-                        const int m_local = cute::get<0>(tAcA(cute::_0{}, rm, rk));
-                        const int k_local = cute::get<1>(tAcA(cute::_0{}, rm, rk));
-                        const int c_global = c_base + m_local;
-                        const int p = p_base + k_local;
+                        tArA_u4[0][rk] = uint4{0, 0, 0, 0};
+                    }
+                } else if (all_same_img && (p_base + BK <= p_end)) {
+                    if (!coord_synced) {
+                        #pragma unroll
+                        for (int rk = 0; rk < K_REPS_A; ++rk) {
+                            const int local_p = p_base + a_k_local[rk] - cur_out_start;
+                            cur_oy[rk] = local_p / cur_Wo;
+                            cur_ox[rk] = local_p - cur_oy[rk] * cur_Wo;
+                        }
+                        coord_synced = true;
+                    } else {
+                        #pragma unroll
+                        for (int rk = 0; rk < K_REPS_A; ++rk) {
+                            cur_ox[rk] += cur_step_dx;
+                            cur_oy[rk] += cur_step_dy;
+                            if (cur_ox[rk] >= cur_Wo) {
+                                cur_ox[rk] -= cur_Wo;
+                                cur_oy[rk] += 1;
+                            }
+                        }
+                    }
 
+                    #pragma unroll
+                    for (int rk = 0; rk < K_REPS_A; ++rk) {
+                        const int iy = cur_oy[rk] * STRIDE + ky - PAD;
+                        const int ix = cur_ox[rk] * STRIDE + kx - PAD;
+                        if (iy >= 0 && iy < cur_H && ix >= 0 && ix < cur_W) {
+                            const int64_t x_offset =
+                                static_cast<int64_t>(cur_in_start + iy * cur_W + ix) * D_in + c_global;
+                            tArA_u4[0][rk] = *reinterpret_cast<const uint4*>(x_ptr + x_offset);
+                        } else {
+                            tArA_u4[0][rk] = uint4{0, 0, 0, 0};
+                        }
+                    }
+                } else {
+                    coord_synced = false;
+                    #pragma unroll
+                    for (int rk = 0; rk < K_REPS_A; ++rk) {
+                        const int p = p_base + a_k_local[rk];
                         bool row_valid = false;
                         int64_t x_offset = 0;
-                        if (c_global < D_in && p < p_end) {
+                        if (p < p_end) {
                             int t_in_start = cur_in_start;
                             int t_out_start = cur_out_start;
                             int t_H = cur_H;
@@ -268,9 +315,9 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
                         }
 
                         if (row_valid) {
-                            tArA_u4[rm][rk] = *reinterpret_cast<const uint4*>(x_ptr + x_offset);
+                            tArA_u4[0][rk] = *reinterpret_cast<const uint4*>(x_ptr + x_offset);
                         } else {
-                            tArA_u4[rm][rk] = uint4{0, 0, 0, 0};
+                            tArA_u4[0][rk] = uint4{0, 0, 0, 0};
                         }
                     }
                 }
@@ -283,8 +330,9 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
                 for (int rm = 0; rm < M_REPS_A; ++rm) {
                     #pragma unroll
                     for (int rk = 0; rk < K_REPS_A; ++rk) {
-                        *reinterpret_cast<uint4*>(&tXsA_w(cute::_0{}, rm, rk, write_stage_tag)) =
-                            tArA_u4[rm][rk];
+                        varlen_convolution::detail::st_shared_u4(
+                            &tXsA_w(cute::_0{}, rm, rk, write_stage_tag),
+                            tArA_u4[rm][rk]);
                     }
                 }
             }
@@ -292,8 +340,9 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
             for (int rn = 0; rn < cute::size<1>(tBrB_g2r); ++rn) {
                 #pragma unroll
                 for (int rk = 0; rk < cute::size<2>(tBrB_g2r); ++rk) {
-                    *reinterpret_cast<uint4*>(&tXsB_w(cute::_0{}, rn, rk, write_stage_tag)) =
-                        *reinterpret_cast<const uint4*>(&tBrB_g2r(cute::_0{}, rn, rk));
+                    varlen_convolution::detail::st_shared_u4(
+                        &tXsB_w(cute::_0{}, rn, rk, write_stage_tag),
+                        *reinterpret_cast<const uint4*>(&tBrB_g2r(cute::_0{}, rn, rk)));
                 }
             }
         };
@@ -598,7 +647,7 @@ at::Tensor varlen_conv_wgrad(
         splits = std::clamp<int64_t>(out_len / 512, 1, 8);
     }
 
-    const bool use_bm64 = (D_in >= 64 && D_in % 64 == 0);
+    const bool use_bm64 = (D_in >= 48);
     at::Tensor workspace_or_out = (splits == 1)
         ? at::empty({k_total, D_out}, x.options().dtype(at::kFloat))
         : at::empty({splits, k_total, D_out}, x.options().dtype(at::kFloat));
