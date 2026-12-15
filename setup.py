@@ -82,6 +82,12 @@ def _build_cuda_extension():
     cutlass_include = _resolve_cutlass_include()
     cxx11_abi = int(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", False))
 
+    print(
+        f"[varlen_convolution] Building CUDA extension: "
+        f"torch={torch.__version__}, cuda={torch.version.cuda}, "
+        f"CXX11_ABI={cxx11_abi}, cutlass={cutlass_include}"
+    )
+
     sources = [
         "Src/binding.cpp",
         "Src/varlen_conv_meta.cu",
@@ -97,6 +103,7 @@ def _build_cuda_extension():
         "cxx": [
             "-O3",
             "-std=c++20",
+            "-fPIC",
             f"-D_GLIBCXX_USE_CXX11_ABI={cxx11_abi}",
         ],
         "nvcc": [
@@ -104,6 +111,9 @@ def _build_cuda_extension():
             "-std=c++20",
             "-gencode=arch=compute_75,code=sm_75",
             "--use_fast_math",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+            "-Xcompiler=-fPIC",
             f"-D_GLIBCXX_USE_CXX11_ABI={cxx11_abi}",
         ],
     }

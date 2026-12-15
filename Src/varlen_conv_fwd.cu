@@ -137,11 +137,15 @@ void dispatch_block_shape(
     int64_t stem_bk_mode,
     cudaStream_t stream) {
 
-    if (D_in == 48 && stem_bk_mode == varlen_convolution::detail::STEM_BK_64_PAD) {
-        dispatch_tile_and_korder<K_SIZE, STRIDE, 64, 64, 64, true>(
-            a_ptr, b_ptr, c_ptr, cu_a, hw_a, cu_c, hw_c, cu_tiles,
-            B, D_in, D_out, num_tiles_fwd, tile_mode, k_order, stream);
-    } else if ((D_in % 32) == 0) {
+    if constexpr (STRIDE == 1) {
+        if (D_in == 48 && stem_bk_mode == varlen_convolution::detail::STEM_BK_64_PAD) {
+            dispatch_tile_and_korder<K_SIZE, STRIDE, 64, 64, 64, true>(
+                a_ptr, b_ptr, c_ptr, cu_a, hw_a, cu_c, hw_c, cu_tiles,
+                B, D_in, D_out, num_tiles_fwd, tile_mode, k_order, stream);
+            return;
+        }
+    }
+    if ((D_in % 32) == 0) {
         if ((D_out % 128) == 0) {
             dispatch_tile_and_korder<K_SIZE, STRIDE, 64, 128, 32, false>(
                 a_ptr, b_ptr, c_ptr, cu_a, hw_a, cu_c, hw_c, cu_tiles,

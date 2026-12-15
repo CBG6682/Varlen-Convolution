@@ -4,6 +4,12 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cute/tensor.hpp>
+#include <cute/algorithm/copy.hpp>
+#include <cute/algorithm/gemm.hpp>
+#include <cute/arch/copy_sm75.hpp>
+#include <cute/arch/mma_sm75.hpp>
+#include <cute/atom/copy_atom.hpp>
+#include <cute/atom/mma_atom.hpp>
 #include <cutlass/half.h>
 
 #include <cstdint>
@@ -88,6 +94,9 @@ struct SwizzleSelector {
 
 // Standard SM75 Tensor Core MMA atom (M=16, N=8, K=8; FP16 inputs, FP32 accumulator).
 using Sm75MmaAtom = cute::MMA_Atom<cute::SM75_16x8x8_F32F16F16F32_TN>;
+
+// Standard 128-bit vector type for CuTe UniversalCopy on SM75+.
+using CopyVec128 = cute::uint128_t;
 
 } // namespace detail
 } // namespace varlen_convolution

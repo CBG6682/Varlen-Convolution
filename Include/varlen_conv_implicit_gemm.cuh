@@ -101,12 +101,15 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_implicit_gemm(
     constexpr int SMEM_B_ELEMS = BK * BN;
     constexpr int SMEM_C_ELEMS = BM * BN;
 
+    static_assert(sizeof(cutlass::half_t) == sizeof(uint16_t),
+                  "cutlass::half_t must match uint16_t size");
+
     union alignas(16) SmemStorage {
         struct {
-            cutlass::half_t A[NUM_STAGES][SMEM_A_ELEMS];
-            cutlass::half_t B[NUM_STAGES][SMEM_B_ELEMS];
+            uint16_t A_raw[NUM_STAGES][SMEM_A_ELEMS];
+            uint16_t B_raw[NUM_STAGES][SMEM_B_ELEMS];
         } gemm;
-        cutlass::half_t C[SMEM_C_ELEMS];
+        uint16_t C_raw[SMEM_C_ELEMS];
     };
 
     __shared__ SmemStorage smem;
@@ -137,27 +140,33 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_implicit_gemm(
     auto smem_layout_A = cute::tile_to_shape(
         smem_layout_A_2d,
         cute::make_shape(cute::Int<BM>{}, cute::Int<BK>{}, cute::Int<NUM_STAGES>{}));
-    auto sA = cute::make_tensor(cute::make_smem_ptr(&smem.gemm.A[0][0]), smem_layout_A);
+    auto sA = cute::make_tensor(
+        cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(&smem.gemm.A_raw[0][0])),
+        smem_layout_A);
 
     using BTraits = SmemBLayoutTraits<BN, BK, IS_B_KMAJOR>;
     auto smem_layout_B_2d = cute::composition(typename BTraits::SwizzleT{}, typename BTraits::Inner2D{});
     auto smem_layout_B = cute::tile_to_shape(
         smem_layout_B_2d,
         cute::make_shape(cute::Int<BN>{}, cute::Int<BK>{}, cute::Int<NUM_STAGES>{}));
-    auto sB = cute::make_tensor(cute::make_smem_ptr(&smem.gemm.B[0][0]), smem_layout_B);
+    auto sB = cute::make_tensor(
+        cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(&smem.gemm.B_raw[0][0])),
+        smem_layout_B);
 
     using SwizzleC = typename varlen_convolution::detail::SwizzleSelector<BN * 2, 2>::type;
     auto smem_layout_C = cute::composition(
         SwizzleC{},
         cute::Layout<cute::Shape<cute::Int<BM>, cute::Int<BN>>,
                      cute::Stride<cute::Int<BN>, cute::_1>>{});
-    auto sC = cute::make_tensor(cute::make_smem_ptr(smem.C), smem_layout_C);
+    auto sC = cute::make_tensor(
+        cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(smem.C_raw)),
+        smem_layout_C);
 
     // G2R / R2S TiledCopy for A (K-major: 128-bit along K)
     constexpr int THREADS_PER_ROW_A = BK / VEC_ELEMS;
     constexpr int ROWS_PER_WAVE_A = NUM_THREADS / THREADS_PER_ROW_A;
     auto g2r_tiled_copy_A = cute::make_tiled_copy(
-        cute::Copy_Atom<cute::UniversalCopy<uint4>, cutlass::half_t>{},
+        cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, cutlass::half_t>{},
         cute::make_layout(cute::make_shape(cute::Int<ROWS_PER_WAVE_A>{}, cute::Int<THREADS_PER_ROW_A>{}),
                           cute::LayoutRight{}),
         cute::Layout<cute::Shape<cute::_1, cute::_8>, cute::Stride<cute::_8, cute::_1>>{});
@@ -176,13 +185,13 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_implicit_gemm(
     auto make_g2r_copy_B = []() {
         if constexpr (IS_B_KMAJOR) {
             return cute::make_tiled_copy(
-                cute::Copy_Atom<cute::UniversalCopy<uint4>, cutlass::half_t>{},
+                cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, cutlass::half_t>{},
                 cute::make_layout(cute::make_shape(cute::Int<B_THREADS_SLOW>{}, cute::Int<B_THREADS_FAST>{}),
                                   cute::LayoutRight{}),
                 cute::Layout<cute::Shape<cute::_1, cute::_8>, cute::Stride<cute::_8, cute::_1>>{});
         } else {
             return cute::make_tiled_copy(
-                cute::Copy_Atom<cute::UniversalCopy<uint4>, cutlass::half_t>{},
+                cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, cutlass::half_t>{},
                 cute::make_layout(cute::make_shape(cute::Int<B_THREADS_FAST>{}, cute::Int<B_THREADS_SLOW>{}),
                                   cute::LayoutLeft{}),
                 cute::Layout<cute::Shape<cute::_8, cute::_1>, cute::Stride<cute::_1, cute::_8>>{});
@@ -202,7 +211,7 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_implicit_gemm(
     constexpr int THREADS_PER_ROW_C = BN / VEC_ELEMS;
     constexpr int ROWS_PER_WAVE_C = NUM_THREADS / THREADS_PER_ROW_C;
     auto s2g_tiled_copy_C = cute::make_tiled_copy(
-        cute::Copy_Atom<cute::UniversalCopy<uint4>, cutlass::half_t>{},
+        cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, cutlass::half_t>{},
         cute::make_layout(cute::make_shape(cute::Int<ROWS_PER_WAVE_C>{}, cute::Int<THREADS_PER_ROW_C>{}),
                           cute::LayoutRight{}),
         cute::Layout<cute::Shape<cute::_1, cute::_8>, cute::Stride<cute::_8, cute::_1>>{});
@@ -273,7 +282,7 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_implicit_gemm(
     uint4 tArA_u4[M_REPS_A];
     alignas(16) cutlass::half_t reg_B_buf[REG_B_ELEMS];
     auto tBrB_g2r = cute::make_tensor(
-        reg_B_buf,
+        cute::make_rmem_ptr(reg_B_buf),
         cute::make_layout(cute::shape(tXsB_r2s(cute::_, cute::_, cute::_, cute::Int<0>{}))));
     auto tBpB = cute::make_tensor<bool>(
         cute::make_shape(cute::size<1>(tBrB_g2r), cute::size<2>(tBrB_g2r)));
@@ -347,19 +356,29 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_implicit_gemm(
         }
     };
 
-    auto write_r2s = [&](int stage) {
+    auto write_r2s = [&](auto stage_tag) {
         #pragma unroll
         for (int m_rep = 0; m_rep < M_REPS_A; ++m_rep) {
-            *reinterpret_cast<uint4*>(&tXsA_r2s(cute::Int<0>{}, m_rep, cute::Int<0>{}, stage)) =
+            *reinterpret_cast<uint4*>(&tXsA_r2s(cute::Int<0>{}, m_rep, cute::Int<0>{}, stage_tag)) =
                 tArA_u4[m_rep];
         }
         #pragma unroll
         for (int n_rep = 0; n_rep < N_REPS_B; ++n_rep) {
             #pragma unroll
             for (int k_rep = 0; k_rep < K_REPS_B; ++k_rep) {
-                *reinterpret_cast<uint4*>(&tXsB_r2s(cute::Int<0>{}, n_rep, k_rep, stage)) =
+                *reinterpret_cast<uint4*>(&tXsB_r2s(cute::Int<0>{}, n_rep, k_rep, stage_tag)) =
                     *reinterpret_cast<const uint4*>(&tBrB_g2r(cute::Int<0>{}, n_rep, k_rep));
             }
+        }
+    };
+
+    auto compute_mma = [&](auto stage_tag) {
+        cute::copy(s2r_tiled_copy_A, tXsA_s2r(cute::_, cute::_, cute::_, stage_tag), tXrA_s2r);
+        cute::copy(s2r_tiled_copy_B, tXsB_s2r(cute::_, cute::_, cute::_, stage_tag), tXrB_s2r);
+
+        #pragma unroll
+        for (int k_mma = 0; k_mma < BK / 8; ++k_mma) {
+            cute::gemm(tiled_mma, tCrA(cute::_, cute::_, k_mma), tCrB(cute::_, cute::_, k_mma), tCrC);
         }
     };
 
@@ -367,42 +386,38 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_implicit_gemm(
     if constexpr (NUM_STAGES == 1) {
         for (int step = 0; step < total_k_steps; ++step) {
             load_g2r(step);
-            write_r2s(0);
+            write_r2s(cute::_0{});
             __syncthreads();
 
-            cute::copy(s2r_tiled_copy_A, tXsA_s2r(cute::_, cute::_, cute::_, cute::Int<0>{}), tXrA_s2r);
-            cute::copy(s2r_tiled_copy_B, tXsB_s2r(cute::_, cute::_, cute::_, cute::Int<0>{}), tXrB_s2r);
-
-            #pragma unroll
-            for (int k_mma = 0; k_mma < BK / 8; ++k_mma) {
-                cute::gemm(tiled_mma, tCrA(cute::_, cute::_, k_mma), tCrB(cute::_, cute::_, k_mma), tCrC);
-            }
+            compute_mma(cute::_0{});
             __syncthreads();
         }
     } else {
         // Prologue: stage 0
-        load_g2r(0);
-        write_r2s(0);
-        __syncthreads();
+        if (total_k_steps > 0) {
+            load_g2r(0);
+            write_r2s(cute::_0{});
+            __syncthreads();
+        }
 
-        for (int step = 0; step < total_k_steps; ++step) {
-            const int stage_curr = step & 1;
-            const int stage_next = stage_curr ^ 1;
-
+        for (int step = 0; step < total_k_steps; step += 2) {
             if (step + 1 < total_k_steps) {
                 load_g2r(step + 1);
             }
-
-            cute::copy(s2r_tiled_copy_A, tXsA_s2r(cute::_, cute::_, cute::_, stage_curr), tXrA_s2r);
-            cute::copy(s2r_tiled_copy_B, tXsB_s2r(cute::_, cute::_, cute::_, stage_curr), tXrB_s2r);
-
-            #pragma unroll
-            for (int k_mma = 0; k_mma < BK / 8; ++k_mma) {
-                cute::gemm(tiled_mma, tCrA(cute::_, cute::_, k_mma), tCrB(cute::_, cute::_, k_mma), tCrC);
+            compute_mma(cute::_0{});
+            if (step + 1 < total_k_steps) {
+                write_r2s(cute::_1{});
+                __syncthreads();
+            } else {
+                break;
             }
 
-            if (step + 1 < total_k_steps) {
-                write_r2s(stage_next);
+            if (step + 2 < total_k_steps) {
+                load_g2r(step + 2);
+            }
+            compute_mma(cute::_1{});
+            if (step + 2 < total_k_steps) {
+                write_r2s(cute::_0{});
                 __syncthreads();
             }
         }

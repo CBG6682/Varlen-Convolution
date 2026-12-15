@@ -45,9 +45,11 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
     constexpr int ACTIVE_THREADS_A = (BM == 64) ? 128 : 64;
 
     // 1. Shared memory layout and budget check
+    static_assert(sizeof(cutlass::half_t) == sizeof(uint16_t),
+                  "cutlass::half_t must match uint16_t size");
     struct alignas(16) MainloopSmem {
-        alignas(16) cutlass::half_t sA[NUM_STAGES * BM * BK];
-        alignas(16) cutlass::half_t sB[NUM_STAGES * BN * BK];
+        alignas(16) uint16_t sA_raw[NUM_STAGES * BM * BK];
+        alignas(16) uint16_t sB_raw[NUM_STAGES * BN * BK];
     };
     union alignas(16) SmemStorage {
         MainloopSmem mainloop;
@@ -102,8 +104,12 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
         cute::Layout<cute::Shape<cute::Int<BM>, cute::Int<BN>>,
                      cute::Stride<cute::Int<BN>, cute::_1>>{}));
 
-    auto sA = cute::make_tensor(cute::make_smem_ptr(smem.mainloop.sA), SmemLayoutA{});
-    auto sB = cute::make_tensor(cute::make_smem_ptr(smem.mainloop.sB), SmemLayoutB{});
+    auto sA = cute::make_tensor(
+        cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(smem.mainloop.sA_raw)),
+        SmemLayoutA{});
+    auto sB = cute::make_tensor(
+        cute::make_smem_ptr(reinterpret_cast<cutlass::half_t*>(smem.mainloop.sB_raw)),
+        SmemLayoutB{});
 
     // TiledMMA balances 4 warps across (M, N)
     using WarpLayout = cute::conditional_t<
@@ -140,35 +146,37 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
         cute::Layout<cute::Shape<cute::_8, cute::_16>, cute::Stride<cute::_1, cute::_8>>,
         cute::Layout<cute::Shape<cute::_2, cute::_32>, cute::Stride<cute::_1, cute::_2>>>;
     auto g2r_tiled_copy_a = cute::make_tiled_copy(
-        cute::Copy_Atom<cute::UniversalCopy<uint4>, cutlass::half_t>{},
+        cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, cutlass::half_t>{},
         ThreadLayoutA{},
         cute::Layout<cute::Shape<cute::_8, cute::_1>, cute::Stride<cute::_1, cute::_8>>{});
     auto g2r_thr_copy_a = g2r_tiled_copy_a.get_thread_slice(
         (tid < ACTIVE_THREADS_A) ? tid : 0);
     auto tXsA_w = g2r_thr_copy_a.partition_D(sA);
-    auto tArA = cute::make_fragment_like(tXsA_w(cute::_, cute::_, cute::_, cute::_0{}));
+
+    constexpr int M_REPS_A = decltype(cute::size<1>(tXsA_w))::value;
+    constexpr int K_REPS_A = decltype(cute::size<2>(tXsA_w))::value;
+    uint4 tArA_u4[M_REPS_A][K_REPS_A];
 
     auto cA = cute::make_identity_tensor(cute::Shape<cute::Int<BM>, cute::Int<BK>>{});
     auto tAcA = g2r_thr_copy_a.partition_S(cA);
 
-    auto row_copy_tiled_a = cute::make_tiled_copy(
-        cute::Copy_Atom<cute::UniversalCopy<uint4>, cutlass::half_t>{},
-        cute::Layout<cute::Shape<cute::_1>, cute::Stride<cute::_1>>{},
-        cute::Layout<cute::Shape<cute::_8>, cute::Stride<cute::_1>>{});
-    auto thr_row_copy_a = row_copy_tiled_a.get_thread_slice(0);
-
     auto g2r_tiled_copy_b = cute::make_tiled_copy(
-        cute::Copy_Atom<cute::UniversalCopy<uint4>, cutlass::half_t>{},
+        cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, cutlass::half_t>{},
         cute::Layout<cute::Shape<cute::_8, cute::_16>, cute::Stride<cute::_1, cute::_8>>{},
         cute::Layout<cute::Shape<cute::_8, cute::_1>, cute::Stride<cute::_1, cute::_8>>{});
     auto g2r_thr_copy_b = g2r_tiled_copy_b.get_thread_slice(tid);
     auto tXsB_w = g2r_thr_copy_b.partition_D(sB);
-    auto tBrB = cute::make_fragment_like(tXsB_w(cute::_, cute::_, cute::_, cute::_0{}));
+
+    constexpr int REG_B_ELEMS = decltype(cute::size(tXsB_w(cute::_, cute::_, cute::_, cute::_0{})))::value;
+    alignas(16) cutlass::half_t reg_B_buf[REG_B_ELEMS];
+    auto tBrB_g2r = cute::make_tensor(
+        cute::make_rmem_ptr(reg_B_buf),
+        cute::make_layout(cute::shape(tXsB_w(cute::_, cute::_, cute::_, cute::_0{}))));
 
     auto cB = cute::make_identity_tensor(cute::Shape<cute::Int<BN>, cute::Int<BK>>{});
     auto tBcB = g2r_thr_copy_b.partition_S(cB);
-    auto tBpB_full = cute::make_tensor<bool>(cute::make_shape(cute::size<1>(tBrB), cute::size<2>(tBrB)));
-    auto tBpB_tail = cute::make_tensor<bool>(cute::make_shape(cute::size<1>(tBrB), cute::size<2>(tBrB)));
+    auto tBpB_full = cute::make_tensor<bool>(cute::make_shape(cute::size<1>(tBrB_g2r), cute::size<2>(tBrB_g2r)));
+    auto tBpB_tail = cute::make_tensor<bool>(cute::make_shape(cute::size<1>(tBrB_g2r), cute::size<2>(tBrB_g2r)));
 
     // 4. Precompute static G2R predicates and image tracking state
     if (total_k_steps > 0) {
@@ -202,11 +210,11 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
                 cute::make_layout(cute::Shape<cute::Int<BN>, cute::Int<BK>>{},
                                   cute::make_stride(cute::_1{}, static_cast<int64_t>(D_out))));
             auto tBgB = g2r_thr_copy_b.partition_S(gB_step);
-            cute::clear(tBrB);
+            cute::clear(tBrB_g2r);
             if (k_step + 1 < total_k_steps) {
-                cute::copy_if(g2r_tiled_copy_b, tBpB_full, tBgB, tBrB);
+                cute::copy_if(g2r_tiled_copy_b, tBpB_full, tBgB, tBrB_g2r);
             } else {
-                cute::copy_if(g2r_tiled_copy_b, tBpB_tail, tBgB, tBrB);
+                cute::copy_if(g2r_tiled_copy_b, tBpB_tail, tBgB, tBrB_g2r);
             }
 
             // Advance image metadata fast-path if p_base crossed image boundary
@@ -223,11 +231,10 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
 
             // Load x (A) per token row with implicit spatial padding
             if (tid < ACTIVE_THREADS_A) {
-                cute::clear(tArA);
                 #pragma unroll
-                for (int rm = 0; rm < cute::size<1>(tArA); ++rm) {
+                for (int rm = 0; rm < M_REPS_A; ++rm) {
                     #pragma unroll
-                    for (int rk = 0; rk < cute::size<2>(tArA); ++rk) {
+                    for (int rk = 0; rk < K_REPS_A; ++rk) {
                         const int m_local = cute::get<0>(tAcA(cute::_0{}, rm, rk));
                         const int k_local = cute::get<1>(tAcA(cute::_0{}, rm, rk));
                         const int c_global = c_base + m_local;
@@ -260,17 +267,11 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
                             }
                         }
 
-                        auto gX_row = cute::make_tensor(
-                            cute::make_gmem_ptr(x_ptr + x_offset),
-                            cute::Layout<cute::Shape<cute::_8>, cute::Stride<cute::_1>>{});
-                        auto rA_row = cute::make_tensor(
-                            cute::make_rmem_ptr(&tArA(cute::_0{}, rm, rk)),
-                            cute::Layout<cute::Shape<cute::_8>, cute::Stride<cute::_1>>{});
-                        auto tXgX_row = thr_row_copy_a.partition_S(gX_row);
-                        auto tXrA_row = thr_row_copy_a.partition_D(rA_row);
-                        auto tXpX_row = cute::make_tensor<bool>(cute::Shape<cute::_1>{});
-                        tXpX_row(0) = row_valid;
-                        cute::copy_if(row_copy_tiled_a, tXpX_row, tXgX_row, tXrA_row);
+                        if (row_valid) {
+                            tArA_u4[rm][rk] = *reinterpret_cast<const uint4*>(x_ptr + x_offset);
+                        } else {
+                            tArA_u4[rm][rk] = uint4{0, 0, 0, 0};
+                        }
                     }
                 }
             }
@@ -279,20 +280,20 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
         auto store_r2s = [&](auto write_stage_tag) {
             if (tid < ACTIVE_THREADS_A) {
                 #pragma unroll
-                for (int rm = 0; rm < cute::size<1>(tArA); ++rm) {
+                for (int rm = 0; rm < M_REPS_A; ++rm) {
                     #pragma unroll
-                    for (int rk = 0; rk < cute::size<2>(tArA); ++rk) {
+                    for (int rk = 0; rk < K_REPS_A; ++rk) {
                         *reinterpret_cast<uint4*>(&tXsA_w(cute::_0{}, rm, rk, write_stage_tag)) =
-                            *reinterpret_cast<const uint4*>(&tArA(cute::_0{}, rm, rk));
+                            tArA_u4[rm][rk];
                     }
                 }
             }
             #pragma unroll
-            for (int rn = 0; rn < cute::size<1>(tBrB); ++rn) {
+            for (int rn = 0; rn < cute::size<1>(tBrB_g2r); ++rn) {
                 #pragma unroll
-                for (int rk = 0; rk < cute::size<2>(tBrB); ++rk) {
+                for (int rk = 0; rk < cute::size<2>(tBrB_g2r); ++rk) {
                     *reinterpret_cast<uint4*>(&tXsB_w(cute::_0{}, rn, rk, write_stage_tag)) =
-                        *reinterpret_cast<const uint4*>(&tBrB(cute::_0{}, rn, rk));
+                        *reinterpret_cast<const uint4*>(&tBrB_g2r(cute::_0{}, rn, rk));
                 }
             }
         };
@@ -350,7 +351,7 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_splitk(
         mC, cute::Shape<cute::Int<BM>, cute::Int<BN>>{}, cute::make_coord(c_tile, n_tile));
 
     auto s2g_tiled_copy_c = cute::make_tiled_copy(
-        cute::Copy_Atom<cute::UniversalCopy<uint4>, float>{},
+        cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, float>{},
         cute::Layout<cute::Shape<cute::_8, cute::_16>, cute::Stride<cute::_16, cute::_1>>{},
         cute::Layout<cute::Shape<cute::_1, cute::_4>, cute::Stride<cute::_4, cute::_1>>{});
     auto s2g_thr_copy_c = s2g_tiled_copy_c.get_thread_slice(tid);
@@ -390,12 +391,15 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_reduce(
     const bool is_interior = (tile_base + TILE_ELEMS <= total_elems);
 
     auto tiled_copy = cute::make_tiled_copy(
-        cute::Copy_Atom<cute::UniversalCopy<uint4>, float>{},
-        cute::Layout<cute::Shape<cute::Int<NUM_THREADS>>, cute::Stride<cute::_1>>{},
-        cute::Layout<cute::Shape<cute::Int<VEC_ELEMS>>, cute::Stride<cute::_1>>{});
+        cute::Copy_Atom<cute::UniversalCopy<varlen_convolution::detail::CopyVec128>, float>{},
+        cute::Layout<cute::Shape<cute::_1, cute::Int<NUM_THREADS>>,
+                     cute::Stride<cute::Int<NUM_THREADS>, cute::_1>>{},
+        cute::Layout<cute::Shape<cute::_1, cute::Int<VEC_ELEMS>>,
+                     cute::Stride<cute::Int<VEC_ELEMS>, cute::_1>>{});
     auto thr_copy = tiled_copy.get_thread_slice(tid);
 
-    using TileLayout = cute::Layout<cute::Shape<cute::Int<TILE_ELEMS>>, cute::Stride<cute::_1>>;
+    using TileLayout = cute::Layout<cute::Shape<cute::_1, cute::Int<TILE_ELEMS>>,
+                                    cute::Stride<cute::Int<TILE_ELEMS>, cute::_1>>;
     auto gOut = cute::make_tensor(cute::make_gmem_ptr(dw_out + tile_base), TileLayout{});
     auto tXgOut = thr_copy.partition_D(gOut);
 
@@ -403,13 +407,13 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_reduce(
     auto rStage = cute::make_fragment_like(tXgOut);
     cute::clear(rAcc);
 
-    auto cTile = cute::make_identity_tensor(cute::Shape<cute::Int<TILE_ELEMS>>{});
+    auto cTile = cute::make_identity_tensor(cute::Shape<cute::_1, cute::Int<TILE_ELEMS>>{});
     auto tXcTile = thr_copy.partition_S(cTile);
-    auto tXpTile = cute::make_tensor<bool>(cute::make_shape(cute::size<1>(tXgOut)));
+    auto tXpTile = cute::make_tensor<bool>(cute::make_shape(cute::size<1>(tXgOut), cute::size<2>(tXgOut)));
     #pragma unroll
-    for (int i = 0; i < cute::size<0>(tXpTile); ++i) {
-        int elem_local = cute::get<0>(tXcTile(cute::_0{}, i));
-        tXpTile(i) = (tile_base + elem_local < total_elems);
+    for (int i = 0; i < cute::size<1>(tXpTile); ++i) {
+        int elem_local = cute::get<1>(tXcTile(cute::_0{}, cute::_0{}, i));
+        tXpTile(cute::_0{}, i) = (tile_base + elem_local < total_elems);
     }
 
     // 2. Fixed-order deterministic FP32 reduction across splits
@@ -422,7 +426,7 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_reduce(
             cute::copy(tiled_copy, tXgIn, rStage);
             #pragma unroll
             for (int v = 0; v < VEC_ELEMS; ++v) {
-                rAcc(v, cute::_0{}) += rStage(v, cute::_0{});
+                rAcc(v, cute::_0{}, cute::_0{}) += rStage(v, cute::_0{}, cute::_0{});
             }
         }
         cute::copy(tiled_copy, rAcc, tXgOut);
@@ -436,7 +440,7 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_varlen_conv_wgrad_reduce(
             cute::copy_if(tiled_copy, tXpTile, tXgIn, rStage);
             #pragma unroll
             for (int v = 0; v < VEC_ELEMS; ++v) {
-                rAcc(v, cute::_0{}) += rStage(v, cute::_0{});
+                rAcc(v, cute::_0{}, cute::_0{}) += rStage(v, cute::_0{}, cute::_0{});
             }
         }
         cute::copy_if(tiled_copy, tXpTile, rAcc, tXgOut);

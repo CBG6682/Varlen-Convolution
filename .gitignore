@@ -28,7 +28,6 @@ __pycache__/
 build/
 dist/
 *.egg-info/
-Wheels/
 *.ncu-rep
 *.ncu-rep-*
 *.nsys-rep
