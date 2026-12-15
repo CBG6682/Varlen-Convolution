@@ -88,14 +88,17 @@ def ref_varlen_conv2d_fwd(
     hw = grid_hw.tolist()
     outs: List[torch.Tensor] = []
 
-    for i, (h, w) in enumerate(hw):
-        start, end = cu[i], cu[i + 1]
-        if h == 0 or w == 0:
-            continue
-        x_img = x[start:end].float().view(1, h, w, d_in).permute(0, 3, 1, 2).contiguous()
-        y_img = F.conv2d(x_img, w_oihw, bias=None, stride=stride, padding=pad)
-        ho, wo = y_img.shape[2], y_img.shape[3]
-        outs.append(y_img.permute(0, 2, 3, 1).reshape(ho * wo, d_out))
+    # Disable cuDNN locally so PyTorch uses exact ATen im2col + cuBLAS SGEMM,
+    # avoiding cuDNN Winograd 5x5 numerical drift in FP32 reference.
+    with torch.backends.cudnn.flags(enabled=False, benchmark=False, deterministic=True, allow_tf32=False):
+        for i, (h, w) in enumerate(hw):
+            start, end = cu[i], cu[i + 1]
+            if h == 0 or w == 0:
+                continue
+            x_img = x[start:end].float().view(1, h, w, d_in).permute(0, 3, 1, 2).contiguous()
+            y_img = F.conv2d(x_img, w_oihw, bias=None, stride=stride, padding=pad)
+            ho, wo = y_img.shape[2], y_img.shape[3]
+            outs.append(y_img.permute(0, 2, 3, 1).reshape(ho * wo, d_out))
 
     if not outs:
         return torch.empty((0, d_out), dtype=torch.float32, device=x.device)
@@ -124,34 +127,36 @@ def ref_varlen_conv2d_bwd(
     dw_accum = torch.zeros_like(w_oihw)
     dy_offset = 0
 
-    for i, (h, w) in enumerate(hw):
-        start, end = cu[i], cu[i + 1]
-        if h == 0 or w == 0:
-            continue
-        x_img = (
-            x[start:end]
-            .float()
-            .view(1, h, w, d_in)
-            .permute(0, 3, 1, 2)
-            .contiguous()
-            .detach()
-            .requires_grad_(True)
-        )
-        y_img = F.conv2d(x_img, w_oihw, bias=None, stride=stride, padding=pad)
-        ho, wo = y_img.shape[2], y_img.shape[3]
-        out_tokens = ho * wo
-        dy_img = (
-            dy[dy_offset : dy_offset + out_tokens]
-            .float()
-            .view(1, ho, wo, d_out)
-            .permute(0, 3, 1, 2)
-            .contiguous()
-        )
-        dy_offset += out_tokens
+    # Disable cuDNN locally so dgrad/wgrad reference also avoids Winograd 5x5 drift.
+    with torch.backends.cudnn.flags(enabled=False, benchmark=False, deterministic=True, allow_tf32=False):
+        for i, (h, w) in enumerate(hw):
+            start, end = cu[i], cu[i + 1]
+            if h == 0 or w == 0:
+                continue
+            x_img = (
+                x[start:end]
+                .float()
+                .view(1, h, w, d_in)
+                .permute(0, 3, 1, 2)
+                .contiguous()
+                .detach()
+                .requires_grad_(True)
+            )
+            y_img = F.conv2d(x_img, w_oihw, bias=None, stride=stride, padding=pad)
+            ho, wo = y_img.shape[2], y_img.shape[3]
+            out_tokens = ho * wo
+            dy_img = (
+                dy[dy_offset : dy_offset + out_tokens]
+                .float()
+                .view(1, ho, wo, d_out)
+                .permute(0, 3, 1, 2)
+                .contiguous()
+            )
+            dy_offset += out_tokens
 
-        grad_x_img, grad_w_img = torch.autograd.grad(y_img, (x_img, w_oihw), dy_img)
-        dx_parts.append(grad_x_img.permute(0, 2, 3, 1).reshape(h * w, d_in))
-        dw_accum = dw_accum + grad_w_img
+            grad_x_img, grad_w_img = torch.autograd.grad(y_img, (x_img, w_oihw), dy_img)
+            dx_parts.append(grad_x_img.permute(0, 2, 3, 1).reshape(h * w, d_in))
+            dw_accum = dw_accum + grad_w_img
 
     if dx_parts:
         dx_ref = torch.cat(dx_parts, dim=0)
