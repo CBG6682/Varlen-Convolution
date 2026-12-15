@@ -732,3 +732,61 @@ def test_torch_compile_fwd_bwd(stride: int) -> None:
     torch.testing.assert_close(x_comp.grad.float(), dx_eager.float(), atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(layer.weight.grad.float(), dw_eager.float(), atol=2e-3, rtol=2e-3)
     torch._dynamo.reset()
+
+
+# ---------------------------------------------------------------------------
+# High-Batch & Extreme Aspect-Ratio Correctness
+# ---------------------------------------------------------------------------
+
+
+HIGH_BATCH_POOL: List[Tuple[int, int]] = [
+    (16, 16),
+    (16, 24),
+    (24, 16),
+    (24, 32),
+    (32, 24),
+    (32, 32),
+    (20, 40),
+    (32, 48),
+]
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "batch_size,k_size,stride",
+    [(32, 3, 1), (32, 7, 1), (32, 3, 2), (64, 3, 1), (64, 3, 2)],
+)
+def test_high_batch_varlen_configs(batch_size: int, k_size: int, stride: int) -> None:
+    hw_list = [HIGH_BATCH_POOL[i % len(HIGH_BATCH_POOL)] for i in range(batch_size)]
+    d_in = 48 if (batch_size == 32 and k_size == 3 and stride == 1) else 64
+    run_fwd_bwd_check(
+        hw_list=hw_list,
+        k_size=k_size,
+        stride=stride,
+        d_in=d_in,
+        d_out=64,
+        seed=100 + batch_size + k_size * 10 + stride,
+    )
+
+
+@requires_cuda
+@pytest.mark.parametrize("k_size,stride", [(3, 1), (5, 1), (7, 1), (3, 2)])
+def test_extreme_aspect_ratio_batch(k_size: int, stride: int) -> None:
+    hw_list = [
+        (1, 64),
+        (64, 1),
+        (3, 127),
+        (127, 3),
+        (16, 256),
+        (256, 16),
+        (17, 19),
+        (64, 64),
+    ]
+    run_fwd_bwd_check(
+        hw_list=hw_list,
+        k_size=k_size,
+        stride=stride,
+        d_in=64,
+        d_out=64,
+        seed=200 + k_size * 10 + stride,
+    )
