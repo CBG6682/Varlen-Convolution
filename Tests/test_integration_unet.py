@@ -34,16 +34,16 @@ class _FallbackHierarchicalVarlenUNet(nn.Module):
 
         # Encoder
         self.patch_embed = PatchEmbed(out_channels=64, kernel_size=3, in_channels=48)
-        self.enc1_conv = VarlenConv2d(64, 64, kernel_size=3, stride=1, bias=False)
+        self.enc1_conv = VarlenConv2d(64, 64, kernel_size=3, stride=1)
         self.enc1_delta = VisionDeltaBlock(d_model=64, num_q_heads=1, num_kv_heads=1, d_k=64, d_v=64)
 
-        self.down_conv = VarlenConv2d(64, 128, kernel_size=3, stride=2, bias=False)
-        self.enc2_ctx_conv = VarlenConv2d(128, 128, kernel_size=3, stride=1, bias=False)
+        self.down_conv = VarlenConv2d(64, 128, kernel_size=3, stride=2)
+        self.enc2_ctx_conv = VarlenConv2d(128, 128, kernel_size=3, stride=2)
         self.enc2_xattn = VarlenCrossAttention1D(d_model=128, num_heads_q=2, num_heads_kv=2, context_dim=128)
         self.enc2_delta = VisionDeltaBlock(d_model=128, num_q_heads=2, num_kv_heads=2, d_k=64, d_v=64)
 
         # Decoder
-        self.up_conv = VarlenConv2d(128, 4 * 64, kernel_size=3, stride=1, bias=False)
+        self.up_conv = VarlenConv2d(128, 4 * 64, kernel_size=3, stride=1)
         icnr_init_(self.up_conv, upscale_factor=2)
         self.pixel_shuffle = VarlenPixelShuffle(upscale_factor=2)
 
@@ -52,7 +52,7 @@ class _FallbackHierarchicalVarlenUNet(nn.Module):
         else:
             self.fuse_proj = None
 
-        self.dec_refine = VarlenConv2d(64, 64, kernel_size=3, stride=1, bias=False)
+        self.dec_refine = VarlenConv2d(64, 64, kernel_size=3, stride=1)
         self.head = nn.Linear(64, 48, bias=True)
 
     def forward(
@@ -68,8 +68,8 @@ class _FallbackHierarchicalVarlenUNet(nn.Module):
 
         # Downscale -> Stage 2
         x2, cu2, hw2 = self.down_conv(x_skip, cu1, hw1)
-        ctx2, _, _ = self.enc2_ctx_conv(F.gelu(x2), cu2, hw2)
-        x2 = x2 + self.enc2_xattn(x2, ctx2, cu2, cu2)
+        ctx2, cu_ctx2, _ = self.enc2_ctx_conv(F.gelu(x2), cu2, hw2)
+        x2 = x2 + self.enc2_xattn(x2, ctx2, cu2, cu_ctx2)
         x2 = self.enc2_delta(x2, cu_seqlens=cu2, grid_hw=hw2)
 
         # Upscale with exact target_hw=hw1 (skip resolution)
@@ -148,6 +148,7 @@ def test_hierarchical_varlen_unet_training_loop(fuse: str, hw_list: List[Tuple[i
                 "enc1_conv": model.enc1_conv,
                 "enc1_delta": model.enc1_delta,
                 "down_conv": model.down_conv,
+                "enc2_ctx_conv": model.enc2_ctx_conv,
                 "enc2_xattn": model.enc2_xattn,
                 "enc2_delta": model.enc2_delta,
                 "up_conv": model.up_conv,

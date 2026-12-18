@@ -278,7 +278,7 @@ def test_espcn_icnr_init_and_patch_roundtrip() -> None:
     torch.manual_seed(99)
     r, c = 2, 48
 
-    conv = VarlenConv2d(c, r * r * c, kernel_size=3, stride=1, bias=False).to(device=device, dtype=torch.float16)
+    conv = VarlenConv2d(c, r * r * c, kernel_size=3, stride=1).to(device=device, dtype=torch.float16)
     icnr_init_(conv, upscale_factor=r)
     ps = VarlenPixelShuffle(upscale_factor=r)
 

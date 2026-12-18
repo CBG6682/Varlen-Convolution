@@ -328,6 +328,7 @@ def run_batch_scaling_sweep(device: torch.device, warmup: int, runs: int) -> Lis
 
     for b_sz in (1, 4, 8, 16, 32):
         hw_list = make_mixed_hw(b_sz)
+        # Measure k4_fwd & pt_loop with x_packed isolated
         x_packed, cu_seqlens, grid_hw, _, out_hw_list = make_varlen_ps_inputs(hw_list, r, c_out, device)
         cu_list = cu_seqlens.cpu().tolist()
         meta = build_pixel_shuffle_meta(cu_seqlens, grid_hw, upscale_factor=r)
@@ -345,23 +346,32 @@ def run_batch_scaling_sweep(device: torch.device, warmup: int, runs: int) -> Lis
             warmup=warmup,
             runs=runs,
         )
+        del x_packed, cu_seqlens, grid_hw, meta
+        torch.cuda.empty_cache()
 
+        # Measure pt_max with x_max isolated
         h_max = max(h for h, _ in hw_list)
         w_max = max(w for _, w in hw_list)
         x_max = torch.randn((b_sz, h_max, w_max, r * r * c_out), device=device, dtype=torch.float16)
-        x_avg = torch.randn((b_sz, 64, 64, r * r * c_out), device=device, dtype=torch.float16)
         pt_max = measure_cuda_op(
             lambda: pytorch_batch_dense_pixel_shuffle(x_max, r, c_out),
             rw_bytes=b_sz * h_max * w_max * r * r * c_out * 4,
             warmup=warmup,
             runs=runs,
         )
+        del x_max
+        torch.cuda.empty_cache()
+
+        # Measure pt_avg with x_avg isolated
+        x_avg = torch.randn((b_sz, 64, 64, r * r * c_out), device=device, dtype=torch.float16)
         pt_avg = measure_cuda_op(
             lambda: pytorch_batch_dense_pixel_shuffle(x_avg, r, c_out),
             rw_bytes=b_sz * 64 * 64 * r * r * c_out * 4,
             warmup=warmup,
             runs=runs,
         )
+        del x_avg
+        torch.cuda.empty_cache()
 
         records.append(
             {
@@ -372,8 +382,6 @@ def run_batch_scaling_sweep(device: torch.device, warmup: int, runs: int) -> Lis
                 "pt_avg_fwd": pt_avg,
             }
         )
-        del x_packed, x_max, x_avg
-        torch.cuda.empty_cache()
 
     return records
 
@@ -418,7 +426,7 @@ def run_ablations(device: torch.device, warmup: int, runs: int) -> Dict[str, Dic
     x_blk, cu_blk, hw_blk, _, _ = make_varlen_ps_inputs(hw_list, r=1, c_out=c_block, device=device)
     cu_blk_list = cu_blk.cpu().tolist()
 
-    k_conv = VarlenConv2d(c_block, 4 * c_block, kernel_size=3, stride=1, bias=False).to(device=device, dtype=torch.float16)
+    k_conv = VarlenConv2d(c_block, 4 * c_block, kernel_size=3, stride=1).to(device=device, dtype=torch.float16)
     k_ps = VarlenPixelShuffle(upscale_factor=2, mode=0)
     pt_conv = nn.Conv2d(c_block, 4 * c_block, kernel_size=3, stride=1, padding=1, bias=False).to(
         device=device, dtype=torch.float16
@@ -437,7 +445,7 @@ def run_ablations(device: torch.device, warmup: int, runs: int) -> Dict[str, Dic
         runs=runs,
     )
     results["upscale_block_pt_loop"] = measure_cuda_op(
-        lambda: torch.cat([pt_ps(pt_conv(img)) for img in imgs_nchw], dim=2),
+        lambda: torch.cat([pt_ps(pt_conv(img)).flatten(2) for img in imgs_nchw], dim=2),
         rw_bytes=rw_blk,
         warmup=warmup,
         runs=runs,

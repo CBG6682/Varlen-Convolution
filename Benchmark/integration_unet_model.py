@@ -64,7 +64,7 @@ class HierarchicalVarlenUNet(nn.Module):
             tile_mode=tile_mode,
             stem_bk_mode=stem_bk_mode,
         )
-        self.enc1_conv = VarlenConv2d(c1, c1, kernel_size=3, stride=1, bias=False, tile_mode=tile_mode)
+        self.enc1_conv = VarlenConv2d(c1, c1, kernel_size=3, stride=1, tile_mode=tile_mode)
         self.enc1_delta = VisionDeltaBlock(
             d_model=c1,
             num_q_heads=heads_s1,
@@ -74,8 +74,8 @@ class HierarchicalVarlenUNet(nn.Module):
         )
 
         # Downscale -> Encoder Stage 2: SRA-style VarlenCrossAttention1D + VisionDeltaBlock
-        self.down_conv = VarlenConv2d(c1, c2, kernel_size=3, stride=2, bias=False, tile_mode=tile_mode)
-        self.enc2_ctx_conv = VarlenConv2d(c2, c2, kernel_size=3, stride=1, bias=False, tile_mode=tile_mode)
+        self.down_conv = VarlenConv2d(c1, c2, kernel_size=3, stride=2, tile_mode=tile_mode)
+        self.enc2_ctx_conv = VarlenConv2d(c2, c2, kernel_size=3, stride=2, tile_mode=tile_mode)
         self.enc2_xattn = VarlenCrossAttention1D(
             d_model=c2,
             num_heads_q=heads_s2,
@@ -91,12 +91,12 @@ class HierarchicalVarlenUNet(nn.Module):
         )
 
         # Decoder: ICNR-initialized sub-pixel conv + K4 VarlenPixelShuffle with target_hw=hw_skip
-        self.up_conv = VarlenConv2d(c2, 4 * c1, kernel_size=3, stride=1, bias=False, tile_mode=tile_mode)
+        self.up_conv = VarlenConv2d(c2, 4 * c1, kernel_size=3, stride=1, tile_mode=tile_mode)
         icnr_init_(self.up_conv, upscale_factor=2)
         self.pixel_shuffle = VarlenPixelShuffle(upscale_factor=2, mode=pixel_shuffle_mode)
 
         self.fuse_proj = nn.Linear(2 * c1, c1, bias=False) if self.fuse == "concat_linear" else None
-        self.dec_refine = VarlenConv2d(c1, c1, kernel_size=3, stride=1, bias=False, tile_mode=tile_mode)
+        self.dec_refine = VarlenConv2d(c1, c1, kernel_size=3, stride=1, tile_mode=tile_mode)
         self.head = nn.Linear(c1, out_channels, bias=True)
 
     def forward(
@@ -112,8 +112,8 @@ class HierarchicalVarlenUNet(nn.Module):
 
         # Downscale -> Stage 2
         x2, cu2, hw2 = self.down_conv(x_skip, cu1, hw1)
-        ctx2, _, _ = self.enc2_ctx_conv(F.gelu(x2), cu2, hw2)
-        x2 = x2 + self.enc2_xattn(x2, ctx2, cu2, cu2)
+        ctx2, cu_ctx2, _ = self.enc2_ctx_conv(F.gelu(x2), cu2, hw2)
+        x2 = x2 + self.enc2_xattn(x2, ctx2, cu2, cu_ctx2)
         x2 = self.enc2_delta(x2, cu_seqlens=cu2, grid_hw=hw2)
 
         # Upscale and align to skip resolution hw1 via K4 target_hw

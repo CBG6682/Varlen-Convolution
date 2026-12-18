@@ -7,8 +7,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# Ensure the compiled CUDA extension is loaded so TORCH_LIBRARY ops exist.
+# Ensure the compiled CUDA extensions are loaded so TORCH_LIBRARY ops exist.
 import varlen_convolution._C  # noqa: F401
+import varlen_convolution._C_pixel_shuffle  # noqa: F401
 
 
 @dataclass
