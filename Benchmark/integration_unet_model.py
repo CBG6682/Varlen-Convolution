@@ -107,14 +107,15 @@ class HierarchicalVarlenUNet(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage 1
         x1, cu1, hw1 = self.patch_embed(x, cu_seqlens, grid_hw)
-        x1, cu1, hw1 = self.enc1_conv(F.gelu(x1), cu1, hw1)
-        x_skip = self.enc1_delta(x1, cu_seqlens=cu1, grid_hw=hw1)
+        x1_conv, cu1, hw1 = self.enc1_conv(F.gelu(x1), cu1, hw1)
+        x1 = x1 + x1_conv
+        x_skip = x1 + self.enc1_delta(x1, cu_seqlens=cu1, grid_hw=hw1)
 
         # Downscale -> Stage 2
         x2, cu2, hw2 = self.down_conv(x_skip, cu1, hw1)
         ctx2, cu_ctx2, _ = self.enc2_ctx_conv(F.gelu(x2), cu2, hw2)
         x2 = x2 + self.enc2_xattn(x2, ctx2, cu2, cu_ctx2)
-        x2 = self.enc2_delta(x2, cu_seqlens=cu2, grid_hw=hw2)
+        x2 = x2 + self.enc2_delta(x2, cu_seqlens=cu2, grid_hw=hw2)
 
         # Upscale and align to skip resolution hw1 via K4 target_hw
         up_feat, cu_up, hw_up = self.up_conv(x2, cu2, hw2)
@@ -125,6 +126,7 @@ class HierarchicalVarlenUNet(nn.Module):
         else:
             x_fused = self.fuse_proj(torch.cat([x_up, x_skip], dim=-1))
 
-        x_dec, cu_dec, hw_dec = self.dec_refine(F.gelu(x_fused), cu_out, hw_out)
+        x_dec_conv, cu_dec, hw_dec = self.dec_refine(F.gelu(x_fused), cu_out, hw_out)
+        x_dec = x_fused + x_dec_conv
         out = self.head(x_dec)
         return out, cu_dec, hw_dec

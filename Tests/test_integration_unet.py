@@ -63,14 +63,15 @@ class _FallbackHierarchicalVarlenUNet(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage 1
         x1, cu1, hw1 = self.patch_embed(x, cu_seqlens, grid_hw)
-        x1, cu1, hw1 = self.enc1_conv(F.gelu(x1), cu1, hw1)
-        x_skip = self.enc1_delta(x1, cu_seqlens=cu1, grid_hw=hw1)
+        x1_conv, cu1, hw1 = self.enc1_conv(F.gelu(x1), cu1, hw1)
+        x1 = x1 + x1_conv
+        x_skip = x1 + self.enc1_delta(x1, cu_seqlens=cu1, grid_hw=hw1)
 
         # Downscale -> Stage 2
         x2, cu2, hw2 = self.down_conv(x_skip, cu1, hw1)
         ctx2, cu_ctx2, _ = self.enc2_ctx_conv(F.gelu(x2), cu2, hw2)
         x2 = x2 + self.enc2_xattn(x2, ctx2, cu2, cu_ctx2)
-        x2 = self.enc2_delta(x2, cu_seqlens=cu2, grid_hw=hw2)
+        x2 = x2 + self.enc2_delta(x2, cu_seqlens=cu2, grid_hw=hw2)
 
         # Upscale with exact target_hw=hw1 (skip resolution)
         up_feat, cu_up, hw_up = self.up_conv(x2, cu2, hw2)
@@ -81,7 +82,8 @@ class _FallbackHierarchicalVarlenUNet(nn.Module):
         else:
             x_fused = self.fuse_proj(torch.cat([x_up, x_skip], dim=-1))
 
-        x_dec, cu_dec, hw_dec = self.dec_refine(F.gelu(x_fused), cu_out, hw_out)
+        x_dec_conv, cu_dec, hw_dec = self.dec_refine(F.gelu(x_fused), cu_out, hw_out)
+        x_dec = x_fused + x_dec_conv
         out = self.head(x_dec)
         return out, cu_dec, hw_dec
 
@@ -105,8 +107,8 @@ def _make_patch_batch(
     n_tok = cu[-1]
     cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
     grid_hw = torch.tensor(hw_list, dtype=torch.int32, device=device)
-    x = torch.randn((n_tok, 48), dtype=torch.float16, device=device) * 0.1
-    target = torch.randn((n_tok, 48), dtype=torch.float16, device=device) * 0.1
+    x = torch.randn((n_tok, 48), dtype=torch.float16, device=device) * 0.5
+    target = torch.randn((n_tok, 48), dtype=torch.float16, device=device) * 0.5
     return x, target, cu_seqlens, grid_hw
 
 
@@ -124,25 +126,48 @@ def test_hierarchical_varlen_unet_training_loop(fuse: str, hw_list: List[Tuple[i
     torch.manual_seed(2026)
 
     model = _build_unet(fuse=fuse).to(device=device, dtype=torch.float16)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, eps=1e-4)
+    loss_scale = 1024.0
 
     x, target, cu, grid_hw = _make_patch_batch(hw_list, device)
     mem_history: List[int] = []
 
     for step in range(5):
         optimizer.zero_grad(set_to_none=True)
-        out, cu_out, hw_out = model(x, cu, grid_hw)
-        assert out.shape == target.shape
-        assert torch.equal(cu_out, cu)
-        assert torch.equal(hw_out, grid_hw)
-        assert torch.isfinite(out).all(), f"Non-finite output at step {step}"
 
-        loss = F.mse_loss(out.float(), target.float())
-        assert torch.isfinite(loss), f"Non-finite loss at step {step}"
-        loss.backward()
+        k4_grad_seen = False
+        hook_handle = None
+        if step == 0:
+            def _k4_bwd_hook(_module, grad_input, grad_output):
+                nonlocal k4_grad_seen
+                g_in = [g for g in grad_input if g is not None]
+                g_out = [g for g in grad_output if g is not None]
+                assert len(g_in) > 0 and len(g_out) > 0, "Missing K4 backward gradients"
+                for g in (*g_in, *g_out):
+                    assert torch.isfinite(g).all(), "Non-finite grad in pixel_shuffle"
+                assert any(g.abs().max().item() > 0.0 for g in g_in), "Zero grad_input in pixel_shuffle"
+                assert any(g.abs().max().item() > 0.0 for g in g_out), "Zero grad_output in pixel_shuffle"
+                k4_grad_seen = True
+
+            hook_handle = model.pixel_shuffle.register_full_backward_hook(_k4_bwd_hook)
+
+        try:
+            out, cu_out, hw_out = model(x, cu, grid_hw)
+            assert out.shape == target.shape
+            assert torch.equal(cu_out, cu)
+            assert torch.equal(hw_out, grid_hw)
+            assert torch.isfinite(out).all(), f"Non-finite output at step {step}"
+
+            loss = F.mse_loss(out.float(), target.float())
+            assert torch.isfinite(loss), f"Non-finite loss at step {step}"
+            (loss * loss_scale).backward()
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
 
         # Verify finite, non-zero gradients across all architectural blocks on step 0.
         if step == 0:
+            assert k4_grad_seen, "Backward hook on pixel_shuffle (K4) did not fire"
             required_blocks = {
                 "patch_embed": model.patch_embed,
                 "enc1_conv": model.enc1_conv,
@@ -161,6 +186,11 @@ def test_hierarchical_varlen_unet_training_loop(fuse: str, hw_list: List[Tuple[i
                 for g in grads:
                     assert torch.isfinite(g).all(), f"Non-finite grad in {name}"
                 assert any(g.abs().max().item() > 0.0 for g in grads), f"Zero grad in {name}"
+
+        with torch.no_grad():
+            for p in model.parameters():
+                if p.grad is not None:
+                    p.grad.div_(loss_scale)
 
         optimizer.step()
         torch.cuda.synchronize()
