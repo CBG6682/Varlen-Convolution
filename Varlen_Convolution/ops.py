@@ -347,3 +347,12 @@ def varlen_conv2d(
         int(split_k),
     )
     return y, meta.cu_out, meta.hw_out
+
+
+from .pixel_shuffle import (  # noqa: E402, F401
+    PixelShuffleMeta,
+    VarlenPixelShuffleFn,
+    build_pixel_shuffle_meta,
+    varlen_pixel_shuffle,
+    varlen_pixel_unshuffle,
+)

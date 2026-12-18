@@ -94,6 +94,9 @@ def _build_cuda_extension():
         "Src/varlen_conv_fwd.cu",
         "Src/varlen_conv_dgrad_bwd.cu",
         "Src/varlen_conv_wgrad_bwd.cu",
+        "Src/varlen_pixel_shuffle_meta.cu",
+        "Src/varlen_pixel_shuffle_fwd.cu",
+        "Src/varlen_pixel_shuffle_bwd.cu",
     ]
     include_dirs = [
         str(ROOT_DIR / "Include"),

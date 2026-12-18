@@ -140,3 +140,11 @@ class PatchEmbed(VarlenConv2d):
             stride=1,
             **kwargs,
         )
+
+
+from .pixel_shuffle import (  # noqa: E402, F401
+    VarlenPixelShuffle,
+    icnr_init_,
+    images_to_varlen_patches,
+    varlen_patches_to_images,
+)
