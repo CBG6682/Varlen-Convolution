@@ -2,13 +2,13 @@
   <img src="Assets/title.svg" alt="Varlen Convolution" width="720">
 </h1>
 
-<p align="center"><em>Dense 2D Variable-Length Convolution for packed multi-resolution image batches, seamlessly compatible with Varlen-Attention and Vision-Gated-DeltaNet</em></p>
+<p align="center"><em>Dense 2D Variable-Length Convolution and Sub-Pixel Upscaling for packed multi-resolution image batches, seamlessly compatible with Varlen-Attention and Vision-Gated-DeltaNet</em></p>
 
 <p align="center">
   <img src="https://img.shields.io/github/last-commit/CBG6682/Varlen-Convolution?style=flat&logo=git&logoColor=white&labelColor=454545&color=7C4DFF" alt="last commit">
   <img src="https://img.shields.io/github/languages/top/CBG6682/Varlen-Convolution?style=flat&labelColor=454545&color=7C4DFF" alt="top language">
   <img src="https://img.shields.io/badge/Arch-SM75%2B%20(T4)-7C4DFF?style=flat&logo=nvidia&logoColor=white&labelColor=454545" alt="arch">
-  <img src="https://img.shields.io/badge/Tests-166%20passed-7C4DFF?style=flat&logo=pytest&logoColor=white&labelColor=454545" alt="tests">
+  <img src="https://img.shields.io/badge/Tests-223%20passed-7C4DFF?style=flat&logo=pytest&logoColor=white&labelColor=454545" alt="tests">
 </p>
 
 <p align="center"><em>Built with the tools and technologies:</em></p>
@@ -23,9 +23,9 @@
 
 <div align="center">
 
-| **10.82x** | **29.63 TFLOPs** | **0.05x – 0.16x VRAM** | **166 / 166** |
+| **10.82x** | **29.63 TFLOPs** | **218.7 GB/s (96.4%)** | **223 / 223** |
 |:---:|:---:|:---:|:---:|
-| Faster vs Loop E2E (`B=128`) | Peak Forward Throughput (`B=32`) | Peak VRAM vs Resize-Max | Correctness & Edge Tests |
+| Faster Conv vs Loop E2E (`B=128`) | Peak Conv Forward Throughput (`B=32`) | Peak K4 BW vs Memcpy Ceiling | Correctness & U-Net Integration Tests |
 
 </div>
 
@@ -34,6 +34,7 @@
 
 - [Overview and ecosystem integration](#overview-and-ecosystem-integration)
 - [Benchmark results and analysis](#benchmark-results-and-analysis)
+- [Pixel shuffle (K4) benchmarks and NCU profiling](#pixel-shuffle-k4-benchmarks-and-ncu-profiling)
 - [Installation and usage](#installation-and-usage)
 
 </details>
@@ -42,7 +43,7 @@
 
 ## Overview and ecosystem integration
 
-`Varlen Convolution` (`varlen_convolution`) is a CUDA/CuTe FP16 Tensor Core library for dense 2D convolution directly on packed multi-resolution image batches `(L_total, D)`. It preserves the native resolution and aspect ratio of every image without resizing or inter-image padding.
+`Varlen Convolution` (`varlen_convolution`) is a CUDA/CuTe library for dense 2D convolution (`VarlenConv2d`, K1–K3 Implicit GEMM) and sub-pixel upscaling (`VarlenPixelShuffle`, K4 ESPCN) directly on packed multi-resolution image batches `(L_total, D)`. It preserves the native resolution and aspect ratio of every image without resizing or inter-image padding.
 
 The library is designed to share the same packed `(L_total, D)` token layout with two companion ecosystem repositories:
 
@@ -52,15 +53,15 @@ The library is designed to share the same packed `(L_total, D)` token layout wit
 ```mermaid
 flowchart LR
     IN["Packed Tokens (L0, 48)"] --> STEM["PatchEmbed (s=1)"]
-    STEM --> CONV1["VarlenConv2d (s=1)"]
-    CONV1 --> GDN["VisionDeltaBlock"]
-    GDN --> DOWN["VarlenConv2d (s=2)"]
-    DOWN --> SRA["VarlenConv2d (s=2)"]
-    DOWN --> XATTN["VarlenCrossAttention1D"]
-    SRA --> XATTN
+    STEM --> CONV1["VarlenConv2d + VisionDeltaBlock"]
+    CONV1 -->|"Skip (hw_skip)"| FUSE["Skip Fuse & Head"]
+    CONV1 --> DOWN["Downscale (s=2)"]
+    DOWN --> XATTN["VarlenCrossAttention1D + VisionDeltaBlock"]
+    XATTN --> UP["UpConv (ICNR) + VarlenPixelShuffle (K4)"]
+    UP --> FUSE
 ```
 
-The entire forward and backward pipeline operates on `(L, D)` tensors end-to-end without intermediate `NCHW` pack/unpack conversions (see `Benchmark/integration_model.py`).
+The entire forward and backward pipeline operates on `(L, D)` tensors end-to-end without intermediate `NCHW` pack/unpack conversions (see `Benchmark/integration_model.py` and `Benchmark/integration_unet_model.py`).
 
 ### Supported formats and input constraints
 
@@ -68,11 +69,13 @@ The entire forward and backward pipeline operates on `(L, D)` tensors end-to-end
 |---|---|---|
 | **Input tensor `x`** | `(L_total, D_in)`, `torch.float16`, contiguous, 16-byte aligned | Packed sequentially in row-major order `(y * W_i + x)` |
 | **Batch metadata** | `cu_seqlens: (B + 1,) int32`, `grid_hw: (B, 2) int32` | `cu[i+1] - cu[i] == H_i * W_i`; supports `B = 0`, `L = 0` |
-| **Weights `weight`** | `(k^2 * D_in, D_out)`, `torch.float16` (or `float32` in `nn.Module`) | No bias (`bias=False`); `weight_from_torch` / `weight_to_torch` helpers |
+| **Weights `weight`** | `(k^2 * D_in, D_out)`, `torch.float16` (or `float32` in `nn.Module`) | No bias; `weight_from_torch` / `weight_to_torch` helpers |
 | **Channel widths (`D_in`, `D_out`)** | `> 0` and divisible by `16` | Supports stem `D_in = 48` via `PatchEmbed` |
-| **Kernel & stride** | `stride = 1`: `k in {3, 5, 7}` · `stride = 2`: `k = 3` | Symmetric padding `k // 2`; `s=2` outputs `ceil(H/2) × ceil(W/2)` |
-| **Resolutions & aspect ratios** | Arbitrary odd/even sizes and extreme aspect ratios | Verified on `1×64`, `64×1`, `3×127`, `16×256`, `256×16`, `17×19` |
-| **PyTorch integration** | Autograd (`Fwd`, `Dgrad`, `Wgrad`), `MetaTensor`, `torch.compile` | Reusable `ConvMeta` (`build_meta`) across consecutive `stride=1` layers |
+| **Kernel & stride (K1–K3)** | `stride = 1`: `k in {3, 5, 7}` · `stride = 2`: `k = 3` | Symmetric padding `k // 2`; `s=2` outputs `ceil(H/2) × ceil(W/2)` |
+| **Pixel shuffle (`K4`)** | `x: (N_in, r^2 * C) -> y: (N_out, C)`, `(r, r, C)` order, `C % 16 == 0` | Specialized `r in {2, 4}` + generic `r >= 2`; optional `target_hw (B, 2)` crop with exact `0.0` bwd fill; `0 B` SMEM / workspace / saved activations |
+| **Upscaling & patch helpers** | `icnr_init_`, `images_to_varlen_patches`, `varlen_patches_to_images` | Axis-1 `icnr_init_` for `VarlenConv2d`; `C = 3 <-> C = 48` (`patch_size = 4`) RGB pack/unpack |
+| **Resolutions & aspect ratios** | Arbitrary odd/even sizes and extreme aspect ratios | Verified on `1×1`, `1×64`, `64×1`, `3×127`, `16×256`, `256×16`, `17×19` |
+| **PyTorch integration** | Autograd (`Fwd`, `Dgrad`, `Wgrad`, `Unshuffle`), `MetaTensor`, `torch.compile` | Reusable `ConvMeta` (`build_meta`) and `PixelShuffleMeta` (`build_pixel_shuffle_meta`) |
 
 > [!NOTE]
 > `VarlenConv2d` and `PatchEmbed` automatically cast `x` to contiguous `torch.float16` when needed and return `(y, cu_out, hw_out)` for direct chaining into subsequent layers.
@@ -179,18 +182,91 @@ All measurements were collected in `demo.ipynb` on an **NVIDIA Tesla T4 (15 GB, 
 
 - **Explanation:** Selecting `BK = 16` (`stem_bk16`) for `D_in = 48` achieves `15.32 TFLOPs` (`1.948 ms`), running **`1.55x`** faster in Forward than `BK = 64` (`stem_bk64`, `9.87 TFLOPs`) by eliminating wasted shared-memory K-tile padding. The `stride = 2` downscale kernel (`downscale_s2`) reaches **`25.90 TFLOPs`**, outperforming `Loop NCHW` by **`3.57x`** and `Loop E2E` by **`15.75x`** in Forward (`1.58x` / `5.01x` in Fwd+Bwd). Both spatial tiling schedules (`tile_2d_8x8` and `tile_linear_64`) deliver nearly identical throughput (`15.89` vs `15.88 TFLOPs`).
 
+---
+
+## Pixel shuffle (K4) benchmarks and NCU profiling
+
+All K4 measurements were collected in `demo.ipynb` on an **NVIDIA Tesla T4 (15 GB, CUDA 13.0, Python 3.13)** using CUDA events (`warmup = 5`, `runs = 20`, reporting median latency). K4 is evaluated against `PyTorch Loop` (`view + permute + reshape`), `Batch Resize-Avg (64×64)`, `Batch Pad-Max`, and the empirical device-to-device `memcpy ceiling` (`torch.clone` on identical byte counts).
+
+<p align="center">
+  <img src="Assets/bench_k4_latency.png" alt="K4 VarlenPixelShuffle Latency vs Channels for r=2 and r=4" width="80%">
+</p>
+
+<p align="center">
+  <img src="Assets/bench_k4_bandwidth.png" alt="K4 Effective Bandwidth vs Memcpy Ceiling for r=2 and r=4" width="80%">
+</p>
+
+<p align="center">
+  <img src="Assets/bench_k4_vram.png" alt="K4 Peak VRAM Scaling across Mixed-Resolution Batch Sizes" width="80%">
+</p>
+
+<p align="center">
+  <img src="Assets/bench_k4_ablation.png" alt="K4 Mode 0 vs 1, target_hw Cropping, and Upscale Block Ablations" width="80%">
+</p>
+
+### Channel and upscale factor sweep (FP16)
+
+| `r` | `C` | Memcpy ceiling (GB/s) | K4 Fwd (`ms` ↓) | K4 Eff. BW (GB/s ↑) | % Ceiling (↑) | Loop Fwd (`ms` ↓) | Speedup (↑) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 16 | 210.1 | **0.215** | 192.4 | 91.6% | 0.561 | **2.60x** |
+| 2 | 32 | 214.0 | **0.436** | 190.1 | 88.8% | 1.111 | 2.55x |
+| 2 | 48 | 229.3 | **0.607** | 204.6 | 89.2% | 1.273 | 2.10x |
+| 2 | 64 | 217.7 | **0.635** | 200.8 | 92.2% | 1.235 | 1.94x |
+| 2 | 96 | 223.9 | **0.622** | 202.1 | 90.3% | 1.239 | 1.99x |
+| 2 | 128 | 225.4 | **0.610** | 210.5 | 93.4% | 1.240 | 2.03x |
+| 2 | 192 | 223.1 | **0.592** | 209.8 | 94.0% | 1.222 | 2.06x |
+| 2 | 256 | 226.9 | **0.569** | **218.7** | **96.4%** | 1.186 | 2.08x |
+| 4 | 16 | 228.1 | **0.651** | 195.8 | 85.8% | 1.239 | 1.90x |
+| 4 | 32 | 228.1 | **0.614** | 209.3 | 91.8% | 1.229 | 2.00x |
+| 4 | 48 | 227.3 | **0.613** | 202.7 | 89.2% | 1.213 | 1.98x |
+| 4 | 64 | 227.6 | **0.584** | 213.1 | 93.6% | 1.200 | 2.05x |
+| 4 | 96 | 226.7 | **0.537** | 212.5 | 93.7% | 1.096 | 2.04x |
+| 4 | 128 | 227.2 | **0.577** | 215.4 | 94.8% | 1.195 | 2.07x |
+| 4 | 192 | 227.6 | **0.587** | 211.6 | 93.0% | 1.202 | 2.05x |
+| 4 | 256 | 227.1 | **0.544** | 217.9 | 95.9% | 1.131 | 2.08x |
+
+### Tile-mode, `target_hw`, and ESPCN upscale block ablations
+
+| Case | Latency (`ms` ↓) | Eff. BW (GB/s ↑) | Peak VRAM (`MB` ↓) | Notes |
+|---|---:|---:|---:|---|
+| `k4_mode0_tgt_off` | 0.647 | 207.3 | **192.00** | Input-row tile, uncropped |
+| `k4_mode1_tgt_off` | **0.630** | **212.7** | **192.00** | Output-gather, uncropped |
+| `pt_loop_tgt_off` | 1.386 | 96.8 | 256.96 | PyTorch Loop baseline (`2.20x` slower than `mode=1`) |
+| `k4_mode0_tgt_on` | 0.641 | 208.9 | **192.00** | Input-row tile with `target_hw` crop (`2.86x` faster vs Loop) |
+| `k4_mode1_tgt_on` | **0.623** | **215.0** | **192.00** | Output-gather with `target_hw` crop (`2.94x` faster vs Loop) |
+| `pt_loop_tgt_on` | 1.833 | 73.1 | 255.85 | PyTorch Loop with `target_hw` crop |
+| `upscale_block_k2_k4` | **2.283** | **36.7** | **224.56** | `VarlenConv2d(64, 256, k=3) + VarlenPixelShuffle(2)` (**1.86x** faster) |
+| `upscale_block_pt_loop` | 4.236 | 19.8 | 225.26 | PyTorch Loop `Conv2d + PixelShuffle` |
+
+### Nsight Compute hardware profile (8 configurations)
+
+| Config | Duration (`us` ↓) | DRAM throughput (% ↑) | Global store (`B/sector` ↑) | Global load (`B/sector`) | Active warps (% ↑) | Regs / thread | SMEM / Bank conflicts |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `r2_c16` | 180.1 | 86.05% | **32.0 / 32** | 24.36 / 32 | 92.77% | 28 | `0 B` / `0` |
+| `r2_c64` | 696.6 | 86.62% | **32.0 / 32** | 24.36 / 32 | 93.57% | 28 | `0 B` / `0` |
+| `r4_c32` | 357.4 | **86.82%** | **32.0 / 32** | 24.36 / 32 | 93.29% | 28 | `0 B` / `0` |
+| `r2_c64_target_hw` | 699.1 | 86.65% | **32.0 / 32** | 23.01 / 32 | 93.86% | 30 | `0 B` / `0` |
+| `bwd_r2_c64` | 694.8 | 85.11% | **32.0 / 32** | 24.36 / 32 | **94.45%** | 28 | `0 B` / `0` |
+| `bwd_r2_c64_target_hw` | 697.2 | 85.65% | **32.0 / 32** | 23.01 / 32 | 94.41% | 28 | `0 B` / `0` |
+| `r2_c64_b_large` (`B=32`) | 564.3 | 86.06% | **32.0 / 32** | 21.92 / 32 | 94.16% | 28 | `0 B` / `0` |
+| `r2_c64_b_small` | 14.7 | 56.88% | 29.92 / 32 | 21.50 / 32 | 79.86% | 30 | `0 B` / `0` |
+
+- **Near-ceiling HBM bandwidth:** K4 reaches **`85.8% – 96.4%`** of the empirical `memcpy ceiling` (`190.1 – 218.7 GB/s`) across all channel widths `C = 16..256` and `r in {2, 4}`, with **`85.1% – 86.8%`** sustained DRAM throughput in Nsight Compute and **`100%` (32/32 B/sector)** coalesced 128-bit stores.
+- **Zero `target_hw` & activation VRAM overhead:** Enabling `target_hw` adds virtually zero overhead (`699.1 us` vs `696.6 us` in NCU; `0.641 ms` vs `0.647 ms` E2E), keeps `100%` branch uniformity (`0` local spills), and saves `~4.0x` VRAM vs `Batch Pad-Max` at `B = 32` (`~768 MB` vs `~3,072 MB`).
+- **Tiny-batch launch bound:** Only `r2_c64_b_small` (`14.7 us`) shows lower DRAM utilization (`56.88%`) because the small grid (`179` CTAs per `ry`) is dominated by kernel launch/tail latency.
+
 ### Strengths and limitations
 
 **Strengths:**
 
-- 🚀 **High end-to-end throughput on packed batches:** Eliminates `(L, D) ↔ NCHW` copies and per-image kernel launches, running **`1.72x – 10.82x`** faster than `Loop (Packed E2E)` across `B = 8..128` and all 6 vision stages, and **`1.48x – 3.57x`** faster than pre-split `Loop (NCHW)` on stems, downsampling, and large-batch regimes.
-- 💾 **Dramatic VRAM efficiency:** Avoids inter-image padding and batch-max resizing, lowering peak VRAM to **`0.05x – 0.26x`** of `Resize-Max` (`94.9%` savings on extreme aspect ratios) and **`0.38x – 0.62x`** of `Loop (Packed E2E)`.
-- 🧩 **Lossless resolution & aspect-ratio preservation:** Processes `16×256`, `256×16`, odd shapes, and `384×384` images in the exact same packed batch while sharing `(L, D)` memory directly with `Varlen-Attention` and `Vision-Gated-DeltaNet`.
-- 🎯 **Verified accuracy, determinism, and PyTorch integration:** Passes all `166 / 166` tests covering FP32 `F.conv2d` parity, bit-exact determinism, `B = 0 / L = 0` edge cases, `MetaTensor`, and `torch.compile`.
+- 🚀 **High end-to-end throughput on packed batches:** Eliminates `(L, D) ↔ NCHW` copies and per-image kernel launches, running **`1.72x – 10.82x`** faster than `Loop (Packed E2E)` on Conv (`B = 8..128`), **`1.90x – 2.94x`** faster than `PyTorch Loop` on K4 Pixel Shuffle, and **`1.86x`** faster on full `VarlenConv2d + VarlenPixelShuffle` upscale blocks.
+- 💾 **Dramatic VRAM efficiency:** Avoids inter-image padding and batch-max resizing, lowering peak VRAM to **`0.05x – 0.26x`** of `Resize-Max` (`94.9%` savings on extreme aspect ratios) and **`~0.25x`** of `Batch Pad-Max` on K4 (`B = 32`), with `0 B` saved activation VRAM for K4 backward.
+- 🧩 **Lossless resolution & aspect-ratio preservation:** Processes `16×256`, `256×16`, odd shapes, and `384×384` images in the exact same packed batch while sharing `(L, D)` memory directly with `Varlen-Attention` and `Vision-Gated-DeltaNet` (verified end-to-end in `HierarchicalVarlenUNet`).
+- 🎯 **Verified accuracy, determinism, and PyTorch integration:** Passes all **`223 / 223`** tests (`166` K1–K3, `51` K4 bit-exact with `nn.PixelShuffle` / `target_hw` / `icnr_init_`, and `6` U-Net integration tests) including `MetaTensor` and `torch.compile`.
 
 **Limitations:**
 
-- 🔧 **Architectural and hyperparameter constraints:** Requires NVIDIA GPU `sm_75+` (compiled specifically for `sm_75` in `setup.py`), `D_in` and `D_out` must be multiples of `16`, and currently does not support `bias`, `groups > 1`, `dilation > 1`, `bf16`/`fp32` Tensor Core compute, or `stride = 2` with `k ≠ 3`.
+- 🔧 **Architectural and layout constraints:** Requires NVIDIA GPU `sm_75+` (compiled specifically for `sm_75` in `setup.py`), `D_in` / `D_out` / `C` must be multiples of `16` (K4 uses `(r, r, C)` channel order; RGB `C = 3` I/O is handled via `images_to_varlen_patches` / `varlen_patches_to_images` with `C = 48`), and Conv does not support `bias`, `groups > 1`, `dilation > 1`, `bf16`/`fp32` Tensor Core compute, or `stride = 2` with `k ≠ 3`.
 - ⚖️ **Backward lag on small-batch, large-resolution, wide-channel/large-kernel layers:** When `B = 8` with large images (`64×96` to `448×320`) and inputs are already pre-split as `NCHW` lists, cuDNN's per-image backward kernels outperform `VarlenConv` Fwd+Bwd at `D = 256, k = 3` (`103.911 ms` vs `138.380 ms`) and `D = 128, k = 5 / 7` (`67.240 ms` vs `84.827 ms`; `141.291 ms` vs `176.662 ms`).
 - 📐 **Minor metadata/workspace overhead on tiny feature maps:** On compact feature maps (`B = 8..128`, `16×24` to `64×64`), `ConvMeta` arrays and `wgrad` `split_k` partial-sum buffers add `2–3 MB` over pre-split `Loop (NCHW)` (`132.1 MB` vs `129.2 MB` at `B = 128`), though still far below `Loop (Packed E2E)` (`317.8 MB`).
 
@@ -213,17 +289,22 @@ pip install --no-build-isolation --no-deps Wheels/varlen_convolution-*.whl
 
 ### Build from source
 
+The package bundles two independent CUDA extensions (`_C` for K1–K3 and `_C_pixel_shuffle` for K4) into a single wheel in `Wheels/`:
+
 ```bash
 git clone --recursive https://github.com/CBG6682/Varlen-Convolution.git
 cd Varlen-Convolution
 git submodule update --init --recursive --depth 1
 
+# Compile all CUDA extensions into a combined wheel:
 FORCE_REBUILD=1 MAX_JOBS=2 pip wheel --no-deps --no-build-isolation -w Wheels/ .
+# Or reuse ABI-compatible .so files from Wheels/ and compile only missing/new extensions:
+# FORCE_REBUILD=0 MAX_JOBS=2 pip wheel --no-deps --no-build-isolation -w Wheels/ .
 pip install --force-reinstall --no-deps Wheels/varlen_convolution-*.whl
 ```
 
 > [!TIP]
-> You can open and run `demo.ipynb` directly on Google Colab (T4 GPU) to automatically clone the repository, reuse or rebuild the wheel, execute all `pytest` suites, and regenerate all benchmark plots.
+> You can open and run `demo.ipynb` directly on Google Colab (T4 GPU) to automatically clone the repository, reuse or rebuild the combined wheel, execute all `pytest` suites (K1–K4 + U-Net integration), run Nsight Compute (`ncu`), and regenerate all benchmark plots.
 
 ### Standalone usage
 
@@ -274,27 +355,68 @@ with torch.no_grad():
     w_back = weight_to_torch(varlen_conv.weight, k_size=3, in_channels=64, out_channels=128)
 ```
 
+### Sub-pixel upscaling (K4), ICNR init, and RGB patch helpers
+
+```python
+import torch
+from varlen_convolution import (
+    VarlenConv2d,
+    VarlenPixelShuffle,
+    icnr_init_,
+    images_to_varlen_patches,
+    varlen_patches_to_images,
+)
+
+device = torch.device("cuda")
+rgb_imgs = [torch.randn((3, 61, 93), device=device, dtype=torch.float16),
+            torch.randn((3, 32, 48), device=device, dtype=torch.float16)]
+
+# Pack variable-size RGB images into (N_total, 48) patches (patch_size=4)
+x_pack, cu, grid_hw, orig_hw = images_to_varlen_patches(rgb_imgs, patch_size=4)
+
+# Downscale (s=2) then ESPCN upscale (r=2) back to exact skip grid_hw via target_hw
+down = VarlenConv2d(48, 64, kernel_size=3, stride=2).to(device=device, dtype=torch.float16)
+up_conv = VarlenConv2d(64, 4 * 48, kernel_size=3, stride=1).to(device=device, dtype=torch.float16)
+icnr_init_(up_conv, upscale_factor=2)
+ps = VarlenPixelShuffle(upscale_factor=2)
+
+feat_down, cu_d, hw_d = down(x_pack, cu, grid_hw)
+feat_up, cu_u, hw_u = up_conv(feat_down, cu_d, hw_d)
+y_pack, cu_out, hw_out = ps(feat_up, cu_u, hw_u, target_hw=grid_hw)
+
+# Unpack back to original RGB image shapes
+rec_imgs = varlen_patches_to_images(y_pack, cu_out, hw_out, patch_size=4, orig_hw=orig_hw)
+```
+
 ### Ecosystem integration (`Varlen-Attention` & `Vision-Gated-DeltaNet`)
 
 ```bash
 git clone --recursive --depth 1 https://github.com/CBG6682/Varlen-Attention.git Third_party/Varlen-Attention
 git clone --recursive --depth 1 https://github.com/CBG6682/Vision-Gated-DeltaNet.git Third_party/Vision-Gated-DeltaNet
 
-pip install --no-deps --no-build-isolation Third_party/Varlen-Attention
-pip install --no-deps --no-build-isolation Third_party/Vision-Gated-DeltaNet
+pip install --no-deps Third_party/Varlen-Attention/wheels/*.whl
+pip install --no-deps Third_party/Vision-Gated-DeltaNet/wheels/*.whl
 ```
 
 ```python
 from Benchmark.integration_model import HierarchicalVarlenVisionNet
+from Benchmark.integration_unet_model import HierarchicalVarlenUNet
 
+# Encoder classifier (K1-K3)
 model = HierarchicalVarlenVisionNet(num_classes=16).cuda().half()
 logits, cu_out, hw_out = model(x, cu_seqlens, grid_hw)
+
+# Encoder-Decoder U-Net (K1-K4 + VisionDeltaBlock + VarlenCrossAttention1D)
+unet = HierarchicalVarlenUNet(in_channels=48, base_channels=64, out_channels=48, fuse="add").cuda().half()
+out_patches, cu_dec, hw_dec = unet(x, cu_seqlens, grid_hw)
 ```
 
 ### Verification and benchmarking
 
 ```bash
-pytest Tests/test_correctness.py -v
-pytest Tests/test_integration.py -v
+pytest Tests/test_correctness.py Tests/test_pixel_shuffle.py -v
+pytest Tests/test_integration.py Tests/test_integration_unet.py -v
 python Benchmark/bench_varlen_conv.py --save-dir Assets/
+python Benchmark/bench_pixel_shuffle.py --save-dir Assets/
+ncu --set full -k "regex:kernel_varlen_pixel_shuffle" --launch-skip 1 --launch-count 1 -o Benchmark/ncu_k4_r2_c64 python Benchmark/profile_ncu_pixel_shuffle.py --config r2_c64
 ```
