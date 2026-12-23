@@ -1,15 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 140" width="900" height="140" role="img" aria-label="Varlen Convolution">
-  <title>Varlen Convolution</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 140" width="900" height="140" role="img" aria-label="Varlen-Convolution">
+  <title>Varlen-Convolution</title>
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="1800" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#651FFF"/>
-      <stop offset="0.25" stop-color="#B388FF"/>
-      <stop offset="0.5" stop-color="#7C4DFF"/>
-      <stop offset="0.75" stop-color="#B388FF"/>
-      <stop offset="1" stop-color="#651FFF"/>
+      <stop offset="0" stop-color="#7C3AED"/>
+      <stop offset="0.25" stop-color="#D946EF"/>
+      <stop offset="0.5" stop-color="#7C3AED"/>
+      <stop offset="0.75" stop-color="#D946EF"/>
+      <stop offset="1" stop-color="#7C3AED"/>
     </linearGradient>
     <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="900" height="140">
-      <text x="450" y="96" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="74" font-weight="800" fill="#fff">Varlen Convolution</text>
+      <rect x="130" y="54" width="12" height="32" rx="6" fill="#fff" fill-opacity="0.75"/>
+      <rect x="150" y="40" width="12" height="60" rx="6" fill="#fff"/>
+      <rect x="170" y="54" width="12" height="32" rx="6" fill="#fff" fill-opacity="0.75"/>
+      <text x="206" y="90" text-anchor="start" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="58" font-weight="800" letter-spacing="-0.5" fill="#fff">Varlen-Convolution</text>
     </mask>
     <style>
       .sweep { animation: sweep 6s linear infinite; }
