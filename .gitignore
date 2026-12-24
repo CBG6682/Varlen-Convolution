@@ -31,3 +31,7 @@ dist/
 *.ncu-rep
 *.ncu-rep-*
 *.nsys-rep
+env.json
+DONE.json
+Wheels/*.whl
+Wheels/.built_commit
